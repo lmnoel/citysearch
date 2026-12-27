@@ -10,8 +10,6 @@ import time
 from pathlib import Path
 
 import geopandas as gpd
-import osmium
-import osmium.geom
 import requests
 from pyproj import Transformer
 from shapely import from_wkb, prepare, to_wkb
@@ -127,165 +125,170 @@ def _create_indexes(conn: sqlite3.Connection) -> None:
     )
 
 
-class _Pass1RelationsAndAreas(osmium.SimpleHandler):
-    """Collect polygons (closed ways & multipolygons) and transit route relation metadata."""
+def _make_osmium_handlers():
+    import osmium
+    import osmium.geom
 
-    def __init__(
-        self,
-        conn: sqlite3.Connection,
-        boundary_wgs84: BaseGeometry,
-        to_proj,
-    ) -> None:
-        super().__init__()
-        self.conn = conn
-        self.boundary = boundary_wgs84
-        self.to_proj = to_proj
-        self.wkbfab = osmium.geom.WKBFactory()
-        self.area_way_ids: set[int] = set()
-        self.stop_node_ids: set[int] = set()
-        self.feature_id = 0
-        self.feature_batch: list[tuple[int, bytes]] = []
-        self.tag_batch: list[tuple[int, str, str]] = []
-        self.rel_batch: list[tuple[int, str, str | None, str | None]] = []
-        self.stop_batch: list[tuple[int, int]] = []
-        self.area_count = 0
+    class _Pass1RelationsAndAreas(osmium.SimpleHandler):
+        """Collect polygons (closed ways & multipolygons) and transit route relation metadata."""
 
-    def _flush(self) -> None:
-        if self.feature_batch:
-            self.conn.executemany("INSERT INTO features(id, geom) VALUES (?, ?)", self.feature_batch)
-            self.feature_batch.clear()
-        if self.tag_batch:
-            self.conn.executemany("INSERT INTO feature_tags(feature_id, k, v) VALUES (?, ?, ?)", self.tag_batch)
-            self.tag_batch.clear()
-        if self.rel_batch:
-            self.conn.executemany(
-                "INSERT OR REPLACE INTO route_relations(rel_id, route, ref, network) VALUES (?, ?, ?, ?)",
-                self.rel_batch,
-            )
-            self.rel_batch.clear()
-        if self.stop_batch:
-            self.conn.executemany("INSERT INTO route_stops(rel_id, node_id) VALUES (?, ?)", self.stop_batch)
-            self.stop_batch.clear()
+        def __init__(
+            self,
+            conn: sqlite3.Connection,
+            boundary_wgs84: BaseGeometry,
+            to_proj,
+        ) -> None:
+            super().__init__()
+            self.conn = conn
+            self.boundary = boundary_wgs84
+            self.to_proj = to_proj
+            self.wkbfab = osmium.geom.WKBFactory()
+            self.area_way_ids: set[int] = set()
+            self.stop_node_ids: set[int] = set()
+            self.feature_id = 0
+            self.feature_batch: list[tuple[int, bytes]] = []
+            self.tag_batch: list[tuple[int, str, str]] = []
+            self.rel_batch: list[tuple[int, str, str | None, str | None]] = []
+            self.stop_batch: list[tuple[int, int]] = []
+            self.area_count = 0
 
-    def area(self, a: osmium.osm.Area) -> None:
-        tags = list(a.tags)
-        if not tags:
-            return
-        try:
-            wkb_4326 = self.wkbfab.create_multipolygon(a)
-        except RuntimeError:
-            return
-        geom_4326 = from_wkb(wkb_4326)
-        if geom_4326.is_empty or not self.boundary.intersects(geom_4326):
-            return
-        if a.from_way():
-            self.area_way_ids.add(a.orig_id())
-        geom_proj = shapely_transform(self.to_proj, geom_4326)
-        self.feature_id += 1
-        self.feature_batch.append((self.feature_id, to_wkb(geom_proj)))
-        for tag in tags:
-            if tag.k == "type":
-                continue
-            self.tag_batch.append((self.feature_id, tag.k, tag.v))
-        self.area_count += 1
-        if len(self.feature_batch) >= 5000:
-            self._flush()
+        def _flush(self) -> None:
+            if self.feature_batch:
+                self.conn.executemany("INSERT INTO features(id, geom) VALUES (?, ?)", self.feature_batch)
+                self.feature_batch.clear()
+            if self.tag_batch:
+                self.conn.executemany("INSERT INTO feature_tags(feature_id, k, v) VALUES (?, ?, ?)", self.tag_batch)
+                self.tag_batch.clear()
+            if self.rel_batch:
+                self.conn.executemany(
+                    "INSERT OR REPLACE INTO route_relations(rel_id, route, ref, network) VALUES (?, ?, ?, ?)",
+                    self.rel_batch,
+                )
+                self.rel_batch.clear()
+            if self.stop_batch:
+                self.conn.executemany("INSERT INTO route_stops(rel_id, node_id) VALUES (?, ?)", self.stop_batch)
+                self.stop_batch.clear()
 
-    def relation(self, r: osmium.osm.Relation) -> None:
-        route = r.tags.get("route")
-        if not route:
-            return
-        members = [(m.ref) for m in r.members if m.type == "n" and m.role in STOP_ROLES]
-        if not members:
-            return
-        self.rel_batch.append((r.id, route, r.tags.get("ref"), r.tags.get("network")))
-        for node_id in members:
-            self.stop_node_ids.add(node_id)
-            self.stop_batch.append((r.id, node_id))
-        if len(self.stop_batch) >= 10000:
-            self._flush()
-
-
-class _Pass2NodesAndWays(osmium.SimpleHandler):
-    """Collect tagged points, non-area ways, and transit route stop nodes inside the city boundary."""
-
-    def __init__(
-        self,
-        conn: sqlite3.Connection,
-        boundary_wgs84: BaseGeometry,
-        to_proj,
-        area_way_ids: set[int],
-        stop_node_ids: set[int],
-        next_feature_id: int,
-    ) -> None:
-        super().__init__()
-        self.conn = conn
-        self.boundary = boundary_wgs84
-        self.to_proj = to_proj
-        self.wkbfab = osmium.geom.WKBFactory()
-        self.area_way_ids = area_way_ids
-        self.stop_node_ids = stop_node_ids
-        self.feature_id = next_feature_id
-        self.feature_batch: list[tuple[int, bytes]] = []
-        self.tag_batch: list[tuple[int, str, str]] = []
-        self.stop_node_batch: list[tuple[int, bytes]] = []
-        self.node_count = 0
-        self.way_count = 0
-
-    def _flush(self) -> None:
-        if self.feature_batch:
-            self.conn.executemany("INSERT INTO features(id, geom) VALUES (?, ?)", self.feature_batch)
-            self.feature_batch.clear()
-        if self.tag_batch:
-            self.conn.executemany("INSERT INTO feature_tags(feature_id, k, v) VALUES (?, ?, ?)", self.tag_batch)
-            self.tag_batch.clear()
-        if self.stop_node_batch:
-            self.conn.executemany(
-                "INSERT OR IGNORE INTO route_stop_nodes(node_id, geom) VALUES (?, ?)",
-                self.stop_node_batch,
-            )
-            self.stop_node_batch.clear()
-
-    def node(self, n: osmium.osm.Node) -> None:
-        if not n.location.valid():
-            return
-        is_stop = n.id in self.stop_node_ids
-        has_tags = len(n.tags) > 0
-        if not is_stop and not has_tags:
-            return
-        pt_4326 = Point(n.location.lon, n.location.lat)
-        if not self.boundary.intersects(pt_4326):
-            return
-        wkb_proj = to_wkb(shapely_transform(self.to_proj, pt_4326))
-        if is_stop:
-            self.stop_node_batch.append((n.id, wkb_proj))
-        if has_tags:
+        def area(self, a: osmium.osm.Area) -> None:
+            tags = list(a.tags)
+            if not tags:
+                return
+            try:
+                wkb_4326 = self.wkbfab.create_multipolygon(a)
+            except RuntimeError:
+                return
+            geom_4326 = from_wkb(wkb_4326)
+            if geom_4326.is_empty or not self.boundary.intersects(geom_4326):
+                return
+            if a.from_way():
+                self.area_way_ids.add(a.orig_id())
+            geom_proj = shapely_transform(self.to_proj, geom_4326)
             self.feature_id += 1
-            self.feature_batch.append((self.feature_id, wkb_proj))
-            for tag in n.tags:
+            self.feature_batch.append((self.feature_id, to_wkb(geom_proj)))
+            for tag in tags:
+                if tag.k == "type":
+                    continue
                 self.tag_batch.append((self.feature_id, tag.k, tag.v))
-            self.node_count += 1
-        if len(self.feature_batch) >= 10000:
-            self._flush()
+            self.area_count += 1
+            if len(self.feature_batch) >= 5000:
+                self._flush()
 
-    def way(self, w: osmium.osm.Way) -> None:
-        if not w.tags or w.id in self.area_way_ids:
-            return
-        try:
-            wkb_4326 = self.wkbfab.create_linestring(w)
-        except RuntimeError:
-            return
-        geom_4326 = from_wkb(wkb_4326)
-        if geom_4326.is_empty or not self.boundary.intersects(geom_4326):
-            return
-        geom_proj = shapely_transform(self.to_proj, geom_4326)
-        self.feature_id += 1
-        self.feature_batch.append((self.feature_id, to_wkb(geom_proj)))
-        for tag in w.tags:
-            self.tag_batch.append((self.feature_id, tag.k, tag.v))
-        self.way_count += 1
-        if len(self.feature_batch) >= 5000:
-            self._flush()
+        def relation(self, r: osmium.osm.Relation) -> None:
+            route = r.tags.get("route")
+            if not route:
+                return
+            members = [m.ref for m in r.members if m.type == "n" and m.role in STOP_ROLES]
+            if not members:
+                return
+            self.rel_batch.append((r.id, route, r.tags.get("ref"), r.tags.get("network")))
+            for node_id in members:
+                self.stop_node_ids.add(node_id)
+                self.stop_batch.append((r.id, node_id))
+            if len(self.stop_batch) >= 10000:
+                self._flush()
+
+    class _Pass2NodesAndWays(osmium.SimpleHandler):
+        """Collect tagged points, non-area ways, and transit route stop nodes inside the city boundary."""
+
+        def __init__(
+            self,
+            conn: sqlite3.Connection,
+            boundary_wgs84: BaseGeometry,
+            to_proj,
+            area_way_ids: set[int],
+            stop_node_ids: set[int],
+            next_feature_id: int,
+        ) -> None:
+            super().__init__()
+            self.conn = conn
+            self.boundary = boundary_wgs84
+            self.to_proj = to_proj
+            self.wkbfab = osmium.geom.WKBFactory()
+            self.area_way_ids = area_way_ids
+            self.stop_node_ids = stop_node_ids
+            self.feature_id = next_feature_id
+            self.feature_batch: list[tuple[int, bytes]] = []
+            self.tag_batch: list[tuple[int, str, str]] = []
+            self.stop_node_batch: list[tuple[int, bytes]] = []
+            self.node_count = 0
+            self.way_count = 0
+
+        def _flush(self) -> None:
+            if self.feature_batch:
+                self.conn.executemany("INSERT INTO features(id, geom) VALUES (?, ?)", self.feature_batch)
+                self.feature_batch.clear()
+            if self.tag_batch:
+                self.conn.executemany("INSERT INTO feature_tags(feature_id, k, v) VALUES (?, ?, ?)", self.tag_batch)
+                self.tag_batch.clear()
+            if self.stop_node_batch:
+                self.conn.executemany(
+                    "INSERT OR IGNORE INTO route_stop_nodes(node_id, geom) VALUES (?, ?)",
+                    self.stop_node_batch,
+                )
+                self.stop_node_batch.clear()
+
+        def node(self, n: osmium.osm.Node) -> None:
+            if not n.location.valid():
+                return
+            is_stop = n.id in self.stop_node_ids
+            has_tags = len(n.tags) > 0
+            if not is_stop and not has_tags:
+                return
+            pt_4326 = Point(n.location.lon, n.location.lat)
+            if not self.boundary.intersects(pt_4326):
+                return
+            wkb_proj = to_wkb(shapely_transform(self.to_proj, pt_4326))
+            if is_stop:
+                self.stop_node_batch.append((n.id, wkb_proj))
+            if has_tags:
+                self.feature_id += 1
+                self.feature_batch.append((self.feature_id, wkb_proj))
+                for tag in n.tags:
+                    self.tag_batch.append((self.feature_id, tag.k, tag.v))
+                self.node_count += 1
+            if len(self.feature_batch) >= 10000:
+                self._flush()
+
+        def way(self, w: osmium.osm.Way) -> None:
+            if not w.tags or w.id in self.area_way_ids:
+                return
+            try:
+                wkb_4326 = self.wkbfab.create_linestring(w)
+            except RuntimeError:
+                return
+            geom_4326 = from_wkb(wkb_4326)
+            if geom_4326.is_empty or not self.boundary.intersects(geom_4326):
+                return
+            geom_proj = shapely_transform(self.to_proj, geom_4326)
+            self.feature_id += 1
+            self.feature_batch.append((self.feature_id, to_wkb(geom_proj)))
+            for tag in w.tags:
+                self.tag_batch.append((self.feature_id, tag.k, tag.v))
+            self.way_count += 1
+            if len(self.feature_batch) >= 5000:
+                self._flush()
+
+    return _Pass1RelationsAndAreas, _Pass2NodesAndWays
 
 
 def build_osm_store(
@@ -299,6 +302,7 @@ def build_osm_store(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     prepare(boundary_wgs84)
     transformer = Transformer.from_crs("EPSG:4326", city.crs, always_xy=True)
+    pass1_cls, pass2_cls = _make_osmium_handlers()
 
     tmp_path: Path | None = None
     conn: sqlite3.Connection | None = None
@@ -308,11 +312,11 @@ def build_osm_store(
         conn = sqlite3.connect(tmp_path)
         _init_schema(conn)
 
-        pass1 = _Pass1RelationsAndAreas(conn, boundary_wgs84, transformer.transform)
+        pass1 = pass1_cls(conn, boundary_wgs84, transformer.transform)
         pass1.apply_file(str(pbf_file), locations=True)
         pass1._flush()
 
-        pass2 = _Pass2NodesAndWays(
+        pass2 = pass2_cls(
             conn,
             boundary_wgs84,
             transformer.transform,
