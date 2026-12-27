@@ -1,0 +1,22 @@
+# VCS & editor metadata
+.git
+.gitignore
+.idea
+.vscode
+.DS_Store
+
+# Local caches & notes
+data/cache
+frontend/public/data
+brief.txt
+docs/media
+
+# Language environments & build outputs
+**/.venv
+**/__pycache__
+**/*.py[cod]
+**/node_modules
+frontend/dist
+**/*.egg-info
+.env
+.env.*

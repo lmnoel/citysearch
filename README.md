@@ -98,6 +98,30 @@ npm run dev
 
 Open `http://localhost:5173`. Downloaded map data is cached locally in `data/cache/` so repeat searches stay fast.
 
+### Option 2: Run with Docker
+
+Build and run separate **frontend** (`nginx`, non-root, read-only) and **backend** (FastAPI, internal network only with a persistent cache volume) containers:
+
+```bash
+docker compose up --build
+```
+
+Open `http://localhost:8080`. The backend container is not exposed directly on the host — `nginx` serves the static app and proxies `/api/*` requests to it over the internal Docker network.
+
+### Option 3: Deploy to Cloud Run (scale to zero, custom domain)
+
+Run the deployment script with your GCP project ID (optional `CUSTOM_DOMAIN` maps a domain with free managed HTTPS):
+
+```bash
+GCP_PROJECT=your-project-id ./scripts/deploy_cloudrun.sh
+# Or with a custom domain:
+GCP_PROJECT=your-project-id CUSTOM_DOMAIN=your-domain.com ./scripts/deploy_cloudrun.sh
+```
+
+This builds `Dockerfile.cloudrun` (via `cloudbuild.yaml`) and deploys a single Cloud Run service with `--max-instances=1 --min-instances=0 --concurrency=4 --memory=2Gi --timeout=60`. It honors `$PORT`, serves the built frontend with security headers, disables `/docs` / `/openapi.json`, caps in-memory LRU caches, skips writing computed layers to tmpfs RAM, and limits overly broad OSM queries. Set a Google Cloud Billing Budget alert to monitor usage.
+
+Local development and `docker compose up` have zero cloud dependencies — no GCP account, keys, or remote services are required.
+
 ## Repo layout
 
 - `backend/` — Python (FastAPI) server and spatial calculations

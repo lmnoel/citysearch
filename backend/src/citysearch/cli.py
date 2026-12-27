@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 from pathlib import Path
 
 from citysearch.config import DEFAULT_CACHE_DIR, REPO_ROOT
@@ -16,7 +17,12 @@ def main() -> None:
 
     serve_parser = subparsers.add_parser("serve", help="Run the FastAPI server for San Francisco")
     serve_parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
-    serve_parser.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
+    serve_parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.environ.get("PORT", "8000")),
+        help="Bind port (default: $PORT or 8000)",
+    )
     serve_parser.add_argument(
         "--cache-dir",
         type=Path,

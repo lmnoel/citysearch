@@ -1,0 +1,45 @@
+# syntax=docker/dockerfile:1
+# Single-container build for Cloud Run (zero Firebase config, scale-to-zero, custom domain).
+
+FROM node:22-slim AS frontend-builder
+WORKDIR /build
+
+COPY api/src/schema.d.ts ./api/src/schema.d.ts
+COPY frontend/package.json frontend/package-lock.json ./frontend/
+RUN npm --prefix frontend ci
+
+COPY frontend/index.html frontend/tsconfig.json frontend/vite.config.ts ./frontend/
+COPY frontend/src ./frontend/src
+RUN npm --prefix frontend run build
+
+
+FROM python:3.13-slim AS runtime
+WORKDIR /app
+
+COPY --from=ghcr.io/astral-sh/uv:0.6.14 /uv /usr/local/bin/uv
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy \
+    PORT=8080 \
+    CITYSEARCH_STATIC_DIR=/app/frontend/dist \
+    CITYSEARCH_EPHEMERAL_CACHE=1 \
+    CITYSEARCH_DISABLE_DOCS=1 \
+    CITYSEARCH_MAX_CACHED_LAYERS=40 \
+    CITYSEARCH_MAX_SOURCE_FEATURES=25000
+
+COPY backend/pyproject.toml backend/uv.lock backend/.python-version ./backend/
+COPY backend/src ./backend/src
+RUN uv --directory backend sync --frozen --no-dev
+
+COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
+
+RUN useradd --create-home --shell /bin/sh citysearch \
+    && mkdir -p /app/data/cache \
+    && chown -R citysearch:citysearch /app/data
+
+USER citysearch
+
+EXPOSE 8080
+
+CMD ["/app/backend/.venv/bin/citysearch", "serve", "--host", "0.0.0.0", "--cache-dir", "/app/data/cache"]

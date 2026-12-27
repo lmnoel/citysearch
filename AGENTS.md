@@ -12,10 +12,12 @@ San Francisco spatial filter explorer (`backend/`, `api/`, `frontend/`, `data/ca
   ```
 - **API shape:** Keep the 7 unified endpoints (`/api/health`, `POST /api/layers` discriminated on `kind`: `osm | point | elevation | fog | canopy | hazard`, `POST /api/layers/source`, `POST /api/composites`, `GET /api/osm/keys`, `GET /api/osm/values`, `GET /api/geocode`).
 - **Two-phase OSM loading:** Render raw features immediately via `POST /api/layers/source` while `POST /api/layers` (`includeSourceGeometry: false`) computes the shaded area.
+- **Stateless backend:** Never persist user state on the server — all user state stays in browser `localStorage`. Backend disk caches are strictly transparent and disposable.
 
 ## Code & UX Rules
 
 - **Never add comments on imports.**
+- **No secrets or PII:** Never hardcode API keys, tokens, credentials, personal emails, or local home paths (`/Users/...`) in tracked files, `User-Agent` headers, screenshots, or commits. Keep all external integrations zero-auth or read from environment variables.
 - **No magic presets:** Every preset field must map 1:1 to a visible, editable control in the layer builder.
 - **Optional filters live in Advanced filters** and auto-expand when populated by a preset or `Edit`.
 - **Presets:** Each preset's `name` must match its chip `label` verbatim. Prefix hazard presets with `Hazard:`. Hide featured quick-preset chips while the expanded drawer is open so presets aren't duplicated.

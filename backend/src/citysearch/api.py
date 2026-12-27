@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import Response
+from fastapi.staticfiles import StaticFiles
 
 from citysearch.canopy import CanopyFetchError
 from citysearch.config import DEFAULT_CACHE_DIR, SAN_FRANCISCO, CityConfig
@@ -24,8 +27,25 @@ from citysearch.schemas import (
     LayerSourceResponse,
     OsmSuggestionsResponse,
 )
-from citysearch.service import CitySearchService, LayerNotFoundError
+from citysearch.service import CitySearchService, LayerNotFoundError, QueryTooLargeError
 from citysearch.taginfo import TaginfoClient, TaginfoFetchError
+
+_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob: https://tiles.openfreemap.org; "
+    "font-src 'self' data: https://tiles.openfreemap.org; "
+    "connect-src 'self' https://tiles.openfreemap.org; "
+    "worker-src 'self' blob:; "
+    "child-src 'self' blob:; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self';"
+)
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def create_app(
@@ -44,12 +64,31 @@ def create_app(
         app.state.geocoder = NominatimClient(cache_dir, app.state.service.bounds_wgs84)
         yield
 
+    disable_docs = _env_flag("CITYSEARCH_DISABLE_DOCS")
     app = FastAPI(
         title="CitySearch API",
         version="0.1.0",
         description="Spatial filter layer computation and compositing API (San Francisco).",
         lifespan=lifespan,
+        docs_url=None if disable_docs else "/docs",
+        redoc_url=None if disable_docs else "/redoc",
+        openapi_url=None if disable_docs else "/openapi.json",
     )
+
+    static_dir_env = os.environ.get("CITYSEARCH_STATIC_DIR")
+    static_path = Path(static_dir_env) if static_dir_env else None
+    serving_static = bool(static_path and static_path.is_dir())
+
+    if serving_static:
+        @app.middleware("http")
+        async def add_security_headers(request: Request, call_next) -> Response:
+            response = await call_next(request)
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            response.headers.setdefault("X-Frame-Options", "DENY")
+            response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+            response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+            response.headers.setdefault("Content-Security-Policy", _CSP)
+            return response
 
     def get_service(request: Request) -> CitySearchService:
         svc: CitySearchService | None = getattr(request.app.state, "service", None)
@@ -66,6 +105,8 @@ def create_app(
         svc = get_service(request)
         try:
             return svc.load_layer_source(payload)
+        except QueryTooLargeError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
         except OverpassTimeoutError as exc:
             raise HTTPException(status_code=504, detail=str(exc)) from exc
         except OverpassFetchError as exc:
@@ -76,6 +117,8 @@ def create_app(
         svc = get_service(request)
         try:
             return svc.create_layer(payload)
+        except QueryTooLargeError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
         except OverpassTimeoutError as exc:
             raise HTTPException(status_code=504, detail=str(exc)) from exc
         except (
@@ -140,5 +183,8 @@ def create_app(
             return geocoder.search(query=q, limit=limit)
         except GeocodeFetchError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    if serving_static and static_path is not None:
+        app.mount("/", StaticFiles(directory=static_path, html=True), name="frontend")
 
     return app
