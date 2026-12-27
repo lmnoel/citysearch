@@ -27,6 +27,33 @@ MAX_SOURCE_OBJ_BYTES = 16 * 1024 * 1024  # 16 MB gzipped safety cap
 MAX_SOURCE_DECOMPRESSED_BYTES = 64 * 1024 * 1024  # 64 MB decompressed safety cap
 
 
+def build_base_snapshot(cache_root: Path, out_path: Path) -> int:
+    """Write compact base cache artifacts (excluding .graphml, overpass/, and computed layers) to out_path."""
+    included = 0
+    with out_path.open("wb") as raw_fh, tarfile.open(fileobj=raw_fh, mode="w:gz") as tf:
+        processed = cache_root / "processed"
+        if processed.is_dir():
+            for path in sorted(processed.iterdir()):
+                if not path.is_file() or path.name.startswith("."):
+                    continue
+                name = path.name
+                if (
+                    "_boundary_" in name
+                    or "_land_boundary_" in name
+                    or (name.endswith(".gpickle") and "_walk_" in name)
+                ):
+                    tf.add(path, arcname=f"processed/{name}")
+                    included += 1
+        for subdir in ("elevation", "transit", "hazards", "fog", "canopy"):
+            sub = cache_root / subdir
+            if sub.is_dir():
+                for path in sorted(sub.iterdir()):
+                    if path.is_file() and not path.name.startswith("."):
+                        tf.add(path, arcname=f"{subdir}/{path.name}")
+                        included += 1
+    return included
+
+
 class GCSCacheStore:
     """Zero-dependency GCS REST cache using Cloud Run's instance metadata token.
 
@@ -162,31 +189,10 @@ class GCSCacheStore:
     def push_base_snapshot(self, cache_root: Path) -> bool:
         """Archive compact base artifacts (excluding .graphml, overpass/, and computed layers)."""
         tmp_path: Path | None = None
-        included = 0
         try:
             with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
                 tmp_path = Path(tmp.name)
-            with tmp_path.open("wb") as raw_fh, tarfile.open(fileobj=raw_fh, mode="w:gz") as tf:
-                processed = cache_root / "processed"
-                if processed.is_dir():
-                    for path in sorted(processed.iterdir()):
-                        if not path.is_file():
-                            continue
-                        name = path.name
-                        if (
-                            "_boundary_" in name
-                            or "_land_boundary_" in name
-                            or (name.endswith(".gpickle") and "_walk_" in name)
-                        ):
-                            tf.add(path, arcname=f"processed/{name}")
-                            included += 1
-                for subdir in ("elevation", "transit", "hazards", "fog", "canopy"):
-                    sub = cache_root / subdir
-                    if sub.is_dir():
-                        for path in sorted(sub.iterdir()):
-                            if path.is_file():
-                                tf.add(path, arcname=f"{subdir}/{path.name}")
-                                included += 1
+            included = build_base_snapshot(cache_root, tmp_path)
             if included == 0:
                 return False
             size_mb = tmp_path.stat().st_size / 1024 / 1024

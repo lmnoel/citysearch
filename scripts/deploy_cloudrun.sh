@@ -148,5 +148,5 @@ SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" \
   --region="${GCP_REGION}" \
   --format='value(status.url)')"
 echo "Deployed: ${SERVICE_URL}"
-echo "Note: base/ in gs://${CACHE_BUCKET} is read-only to the Cloud Run SA. Pre-seed base/san_francisco_base_v1.tar.gz once with your deployer account to avoid cold Overpass/DEM fetches."
+echo "Note: base/ in gs://${CACHE_BUCKET} is read-only to the Cloud Run SA. Pre-seed it once from your local cache with: CACHE_BUCKET=${CACHE_BUCKET} ./scripts/seed_gcs_base.sh"
 echo "Reminder: configure a GCP Billing Budget alert in Cloud Console and a lifecycle rule on the Cloud Build staging bucket."
