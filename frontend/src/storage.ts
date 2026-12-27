@@ -26,7 +26,7 @@ export function loadPersistedState(): PersistedState {
       compositeVisible: parsed.compositeVisible ?? true,
       compositeOpacity:
         typeof parsed.compositeOpacity === "number" ? parsed.compositeOpacity : 0.52,
-      layers: parsed.layers,
+      layers: parsed.layers.slice(0, 20),
     };
   } catch {
     return defaultPersistedState();

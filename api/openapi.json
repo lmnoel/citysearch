@@ -180,7 +180,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "maxLength": 100,
+              "maxLength": 64,
               "description": "Substring/prefix filter for OSM keys",
               "default": "",
               "title": "Q"
@@ -236,7 +236,7 @@
             "schema": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 100,
+              "maxLength": 64,
               "description": "OSM key to look up values for",
               "title": "Key"
             },
@@ -248,7 +248,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "maxLength": 100,
+              "maxLength": 64,
               "description": "Substring/prefix filter for OSM values",
               "default": "",
               "title": "Q"
@@ -304,7 +304,7 @@
             "schema": {
               "type": "string",
               "minLength": 2,
-              "maxLength": 200,
+              "maxLength": 160,
               "description": "Street address or place name in San Francisco",
               "title": "Q"
             },
@@ -397,6 +397,7 @@
               "type": "string"
             },
             "type": "array",
+            "maxItems": 25,
             "title": "Include"
           },
           "exclude": {
@@ -404,6 +405,7 @@
               "type": "string"
             },
             "type": "array",
+            "maxItems": 25,
             "title": "Exclude"
           },
           "includeMode": {
@@ -995,7 +997,7 @@
             "anyOf": [
               {
                 "type": "number",
-                "maximum": 120.0,
+                "maximum": 60.0,
                 "exclusiveMinimum": 0.0
               },
               {
@@ -1132,7 +1134,7 @@
             "anyOf": [
               {
                 "type": "number",
-                "maximum": 10000.0,
+                "maximum": 5000.0,
                 "exclusiveMinimum": 0.0
               },
               {
@@ -1146,7 +1148,7 @@
             "anyOf": [
               {
                 "type": "number",
-                "maximum": 120.0,
+                "maximum": 60.0,
                 "exclusiveMinimum": 0.0
               },
               {
@@ -1179,6 +1181,8 @@
               "type": "string"
             },
             "type": "array",
+            "maxItems": 10,
+            "minItems": 1,
             "title": "Routetypes",
             "description": "OSM route=* relation types whose stop/platform member nodes should be included."
           },
@@ -1186,7 +1190,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "maxLength": 100
+                "maxLength": 64
               },
               {
                 "type": "null"
@@ -1199,7 +1203,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "maxLength": 100
+                "maxLength": 64
               },
               {
                 "type": "null"

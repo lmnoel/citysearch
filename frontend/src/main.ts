@@ -830,8 +830,7 @@ class CitySearchApp {
     };
     updateRestoreSubtitle();
 
-    await Promise.all(
-      savedLayers.map(async (saved: PersistedLayer) => {
+    const restoreLayer = async (saved: PersistedLayer): Promise<void> => {
         const kind = saved.kind ?? "osm";
         try {
           let res: LayerResponse;
@@ -902,6 +901,17 @@ class CitySearchApp {
         } finally {
           remaining -= 1;
           updateRestoreSubtitle();
+        }
+    };
+
+    // Cap parallel restore requests so reloads don't saturate max-instances=1 concurrency.
+    const queue = [...savedLayers];
+    const workerCount = Math.min(3, queue.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (queue.length > 0) {
+          const next = queue.shift();
+          if (next) await restoreLayer(next);
         }
       }),
     );
@@ -1298,11 +1308,11 @@ class CitySearchApp {
     this.pointFieldsEl.hidden = this.formKind !== "point";
     const isOsmTime = this.formMode !== "radius";
     this.distanceLabelEl.textContent = isOsmTime ? "Time (min)" : "Distance (m)";
-    this.distanceInputEl.max = isOsmTime ? "120" : "5000";
+    this.distanceInputEl.max = isOsmTime ? "60" : "5000";
 
     const isPointTime = this.formPointMode !== "radius";
     this.pinDistanceLabelEl.textContent = isPointTime ? "Time (min)" : "Distance (m)";
-    this.pinDistanceInputEl.max = isPointTime ? "120" : "10000";
+    this.pinDistanceInputEl.max = isPointTime ? "60" : "5000";
 
     this.edgeBufferFieldEl.hidden = this.formMode === "radius";
     this.pinEdgeBufferFieldEl.hidden = this.formPointMode === "radius";
@@ -1589,11 +1599,11 @@ class CitySearchApp {
       }
       const budgetVal = Number.parseFloat(this.pinDistanceInputEl.value);
       const isTime = this.formPointMode !== "radius";
-      if (isTime && (!Number.isFinite(budgetVal) || budgetVal <= 0 || budgetVal > 120)) {
-        return { error: "Time must be between 1 and 120 minutes." };
+      if (isTime && (!Number.isFinite(budgetVal) || budgetVal <= 0 || budgetVal > 60)) {
+        return { error: "Time must be between 1 and 60 minutes." };
       }
-      if (!isTime && (!Number.isFinite(budgetVal) || budgetVal <= 0 || budgetVal > 10000)) {
-        return { error: "Distance must be between 1 and 10000 meters." };
+      if (!isTime && (!Number.isFinite(budgetVal) || budgetVal <= 0 || budgetVal > 5000)) {
+        return { error: "Distance must be between 1 and 5000 meters." };
       }
       const edgeBufferM = Number.parseFloat(this.pinEdgeBufferInputEl.value);
       if (isTime && (!Number.isFinite(edgeBufferM) || edgeBufferM < 5 || edgeBufferM > 100)) {
@@ -1697,8 +1707,8 @@ class CitySearchApp {
 
     const budgetVal = Number.parseFloat(this.distanceInputEl.value);
     const isTime = this.formMode !== "radius";
-    if (isTime && (!Number.isFinite(budgetVal) || budgetVal <= 0 || budgetVal > 120)) {
-      return { error: "Time must be between 1 and 120 minutes." };
+    if (isTime && (!Number.isFinite(budgetVal) || budgetVal <= 0 || budgetVal > 60)) {
+      return { error: "Time must be between 1 and 60 minutes." };
     }
     if (!isTime && (!Number.isFinite(budgetVal) || budgetVal <= 0 || budgetVal > 5000)) {
       return { error: "Distance must be between 1 and 5000 meters." };

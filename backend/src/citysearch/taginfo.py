@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 import requests
@@ -14,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 TAGINFO_BASE_URL = "https://taginfo.openstreetmap.org/api/4"
 TAGINFO_CACHE_TTL_S = 7 * 24 * 60 * 60
-USER_AGENT = "citysearch-local-dev"
+MAX_MEM_ENTRIES = 256
 
 
 class TaginfoFetchError(RuntimeError):
@@ -22,14 +25,35 @@ class TaginfoFetchError(RuntimeError):
 
 
 class TaginfoClient:
-    """TTL disk-cached proxy for OpenStreetMap Taginfo API v4."""
+    """TTL-cached proxy for OpenStreetMap Taginfo API v4 (bounded in-memory LRU when ephemeral)."""
 
-    def __init__(self, cache_root: Path, ttl_seconds: int = TAGINFO_CACHE_TTL_S) -> None:
+    def __init__(
+        self,
+        cache_root: Path,
+        ttl_seconds: int = TAGINFO_CACHE_TTL_S,
+        ephemeral: bool = False,
+    ) -> None:
+        self.ephemeral = ephemeral
         self.cache_dir = cache_root / "taginfo"
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        if not self.ephemeral:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.ttl_seconds = ttl_seconds
+        self.user_agent = os.environ.get("CITYSEARCH_USER_AGENT", "citysearch-local-dev")
+        self._lock = threading.Lock()
+        self._mem_cache: OrderedDict[str, tuple[float, dict]] = OrderedDict()
 
     def _read_cache(self, name: str, key: str) -> tuple[dict, bool]:
+        mem_key = f"{name}:{key}"
+        with self._lock:
+            entry = self._mem_cache.get(mem_key)
+            if entry is not None:
+                ts, payload = entry
+                if (time.time() - ts) <= self.ttl_seconds:
+                    self._mem_cache.move_to_end(mem_key)
+                    return payload, True
+                del self._mem_cache[mem_key]
+        if self.ephemeral:
+            return {}, False
         path = self.cache_dir / f"{name}_{key}.json"
         if not path.exists():
             return {}, False
@@ -37,16 +61,30 @@ class TaginfoClient:
         if age > self.ttl_seconds:
             return {}, False
         try:
-            return json.loads(path.read_text(encoding="utf-8")), True
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            self._set_mem(mem_key, payload)
+            return payload, True
         except (OSError, json.JSONDecodeError):
             return {}, False
 
+    def _set_mem(self, mem_key: str, payload: dict) -> None:
+        with self._lock:
+            if mem_key in self._mem_cache:
+                self._mem_cache.move_to_end(mem_key)
+            self._mem_cache[mem_key] = (time.time(), payload)
+            while len(self._mem_cache) > MAX_MEM_ENTRIES:
+                self._mem_cache.popitem(last=False)
+
     def _write_cache(self, name: str, key: str, payload: dict) -> None:
+        self._set_mem(f"{name}:{key}", payload)
+        if self.ephemeral:
+            return
         path = self.cache_dir / f"{name}_{key}.json"
         path.write_text(json.dumps(payload), encoding="utf-8")
 
     def _fetch(self, cache_name: str, endpoint: str, params: dict[str, str | int]) -> tuple[dict, bool]:
-        key = stable_key(endpoint, params)
+        key_params = {k: v.lower() if isinstance(v, str) else v for k, v in params.items()}
+        key = stable_key(endpoint, key_params)
         cached_payload, hit = self._read_cache(cache_name, key)
         if hit:
             return cached_payload, True
@@ -56,17 +94,17 @@ class TaginfoClient:
             response = requests.get(
                 url,
                 params=params,
-                headers={"User-Agent": USER_AGENT},
+                headers={"User-Agent": self.user_agent},
                 timeout=10,
             )
             response.raise_for_status()
             payload = response.json()
         except (requests.exceptions.RequestException, ValueError) as exc:
-            # Serve stale cache if present when Taginfo is temporarily unreachable.
-            stale_path = self.cache_dir / f"{cache_name}_{key}.json"
-            if stale_path.exists():
-                logger.warning("Taginfo request failed; serving stale cache (%s): %s", stale_path.name, exc)
-                return json.loads(stale_path.read_text(encoding="utf-8")), True
+            if not self.ephemeral:
+                stale_path = self.cache_dir / f"{cache_name}_{key}.json"
+                if stale_path.exists():
+                    logger.warning("Taginfo request failed; serving stale cache (%s): %s", stale_path.name, exc)
+                    return json.loads(stale_path.read_text(encoding="utf-8")), True
             raise TaginfoFetchError(f"Taginfo request failed: {exc}") from exc
 
         self._write_cache(cache_name, key, payload)

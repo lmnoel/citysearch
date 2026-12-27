@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 from pathlib import Path
 
 import networkx as nx
@@ -49,7 +50,12 @@ OVERPASS_MIRRORS = [
 ]
 
 
+class TransitFetchError(RuntimeError):
+    """Raised when downloading OSM transit routes fails."""
+
+
 def _overpass_post(query: str) -> dict:
+    user_agent = os.environ.get("CITYSEARCH_USER_AGENT", "citysearch-local-dev")
     last_err: Exception | None = None
     for url in OVERPASS_MIRRORS:
         try:
@@ -57,15 +63,15 @@ def _overpass_post(query: str) -> dict:
             response = requests.post(
                 url,
                 data={"data": query},
-                headers={"User-Agent": "citysearch-local-dev"},
-                timeout=70,
+                headers={"User-Agent": user_agent},
+                timeout=25,
             )
             response.raise_for_status()
             return response.json()
         except (requests.exceptions.RequestException, ValueError) as exc:
             logger.warning("Overpass mirror %s failed: %s", url, exc)
             last_err = exc
-    raise RuntimeError(f"Failed to download OSM transit data: {last_err}")
+    raise TransitFetchError(f"Failed to download OSM transit data: {last_err}")
 
 
 def _way_coords_proj(

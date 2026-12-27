@@ -36,16 +36,18 @@ class HealthResponse(BaseModel):
 class RouteStopsFilter(BaseModel):
     routeTypes: list[str] = Field(
         ...,
+        min_length=1,
+        max_length=10,
         description="OSM route=* relation types whose stop/platform member nodes should be included.",
     )
     refRegex: str | None = Field(
         default=None,
-        max_length=100,
+        max_length=64,
         description="Optional regex matched against the route relation's ref tag (e.g. '(R|X)$').",
     )
     network: str | None = Field(
         default=None,
-        max_length=100,
+        max_length=64,
         description="Optional exact match against the route relation's network tag (e.g. 'Muni').",
     )
 
@@ -55,6 +57,8 @@ class RouteStopsFilter(BaseModel):
         cleaned = sorted(set(v.strip() for v in value if v and v.strip()))
         if not cleaned:
             raise ValueError("routeTypes must contain at least one value")
+        if len(cleaned) > 10 or any(not re.fullmatch(r"[a-z_]{1,32}", v) for v in cleaned):
+            raise ValueError("routeTypes must contain at most 10 lowercase alphanumeric/underscore values (≤ 32 chars)")
         return cleaned
 
     @field_validator("refRegex")
@@ -65,6 +69,23 @@ class RouteStopsFilter(BaseModel):
         cleaned = value.strip()
         if not cleaned:
             return None
+        # Allow only safe, linear-time route patterns (no nested groups or repeated alternations).
+        if not re.fullmatch(r"[A-Za-z0-9|()^$.*+?\[\]\-_ ]+", cleaned):
+            raise ValueError("refRegex contains unsupported characters")
+        depth = 0
+        for ch in cleaned:
+            if ch == "(":
+                depth += 1
+                if depth > 1:
+                    raise ValueError("refRegex must not contain nested groups")
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    raise ValueError("refRegex has unmatched parenthesis")
+        if depth != 0:
+            raise ValueError("refRegex has unmatched parenthesis")
+        if re.search(r"\([^)]*[+*|][^)]*\)[+*?]", cleaned) or re.search(r"[+*]{2,}", cleaned):
+            raise ValueError("refRegex must not contain ambiguous or nested quantifiers")
         try:
             re.compile(cleaned)
         except re.error as exc:
@@ -92,17 +113,21 @@ class LayerSourceRequest(BaseModel):
     @field_validator("tags")
     @classmethod
     def validate_tags(cls, value: dict[str, TagValue]) -> dict[str, TagValue]:
+        if len(value) > 10:
+            raise ValueError("At most 10 tag keys are allowed per layer")
         cleaned: dict[str, TagValue] = {}
         for raw_key, raw_val in value.items():
             key = raw_key.strip()
-            if not key:
-                raise ValueError("tag keys must be non-empty strings")
+            if not key or len(key) > 64:
+                raise ValueError("tag keys must be 1–64 characters")
             if raw_val is True:
                 cleaned[key] = True
             else:
                 items = [v.strip() for v in raw_val if v and v.strip()]
                 if not items:
                     raise ValueError(f"tag '{key}' must specify at least one non-empty value or true")
+                if len(items) > 20 or any(len(v) > 64 for v in items):
+                    raise ValueError(f"tag '{key}' allows at most 20 values (each ≤ 64 characters)")
                 cleaned[key] = sorted(set(items))
         return dict(sorted(cleaned.items()))
 
@@ -129,7 +154,7 @@ class OsmLayerRequest(LayerSourceRequest):
     timeMinutes: float | None = Field(
         default=None,
         gt=0,
-        le=120,
+        le=60,
         description="Travel time budget in minutes when distanceMode='network' or 'transit' (walk speed 4.8 km/h).",
         examples=[10],
     )
@@ -164,13 +189,13 @@ class PointLayerRequest(BaseModel):
     distanceM: float | None = Field(
         default=None,
         gt=0,
-        le=10000,
+        le=5000,
         description="Straight-line radius in meters when distanceMode='radius'.",
     )
     timeMinutes: float | None = Field(
         default=None,
         gt=0,
-        le=120,
+        le=60,
         description="Travel time budget in minutes when distanceMode='network' or 'transit' (walk speed 4.8 km/h).",
     )
     networkEdgeBufferM: float = Field(
@@ -297,9 +322,16 @@ class LayerSourceResponse(BaseModel):
 
 
 class CompositeRequest(BaseModel):
-    include: list[str] = Field(default_factory=list)
-    exclude: list[str] = Field(default_factory=list)
+    include: list[str] = Field(default_factory=list, max_length=25)
+    exclude: list[str] = Field(default_factory=list, max_length=25)
     includeMode: IncludeMode = "and"
+
+    @field_validator("include", "exclude")
+    @classmethod
+    def validate_ids(cls, value: list[str]) -> list[str]:
+        if any(not re.fullmatch(r"[0-9a-f]{16}", v) for v in value):
+            raise ValueError("layer IDs must be 16-character lowercase hex strings")
+        return value
 
 
 class FunnelStep(BaseModel):

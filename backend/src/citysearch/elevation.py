@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+import tempfile
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -131,12 +133,25 @@ def _fetch_tile(cache_dir: Path, zoom: int, x: int, y: int) -> Image.Image:
 
     url = TERRARIUM_URL.format(z=zoom, x=x, y=y)
     try:
-        response = requests.get(url, timeout=30)
+        response = requests.get(
+            url,
+            headers={"User-Agent": os.environ.get("CITYSEARCH_USER_AGENT", "citysearch-local-dev")},
+            timeout=30,
+        )
         response.raise_for_status()
     except requests.exceptions.RequestException as exc:
         raise ElevationFetchError(f"Failed to download elevation tile {zoom}/{x}/{y}: {exc}") from exc
 
-    tile_path.write_bytes(response.content)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=cache_dir, suffix=".png", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(response.content)
+        os.replace(tmp_path, tile_path)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
     with Image.open(BytesIO(response.content)) as img:
         return img.copy()
 

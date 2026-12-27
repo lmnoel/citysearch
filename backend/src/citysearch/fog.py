@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Literal
 
@@ -33,6 +35,19 @@ class FogFetchError(RuntimeError):
     """Raised when downloading summertime fog data fails."""
 
 
+def _write_gpkg_atomic(gdf: gpd.GeoDataFrame, cache_path: Path) -> None:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=cache_path.parent, suffix=".gpkg", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        gdf.to_file(tmp_path, driver="GPKG")
+        os.replace(tmp_path, cache_path)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _load_fog_gdf(
     city: CityConfig,
     land_boundary_proj: BaseGeometry,
@@ -59,7 +74,12 @@ def _load_fog_gdf(
 
     logger.info("Fetching summertime fog classes for %s", city.name)
     try:
-        response = requests.get(FOG_SERVICE_URL, params=params, timeout=30)
+        response = requests.get(
+            FOG_SERVICE_URL,
+            params=params,
+            headers={"User-Agent": os.environ.get("CITYSEARCH_USER_AGENT", "citysearch-local-dev")},
+            timeout=30,
+        )
         response.raise_for_status()
         payload = response.json()
     except (requests.exceptions.RequestException, ValueError) as exc:
@@ -68,7 +88,7 @@ def _load_fog_gdf(
     features = payload.get("features") or []
     if not features:
         empty = gpd.GeoDataFrame({"class_code": [], "geometry": []}, geometry="geometry", crs=city.crs)
-        empty.to_file(cache_path, driver="GPKG")
+        _write_gpkg_atomic(empty, cache_path)
         return empty
 
     gdf_4326 = gpd.GeoDataFrame.from_features(features, crs="EPSG:4326")
@@ -80,7 +100,7 @@ def _load_fog_gdf(
     ).to_crs(city.crs)
     gdf_proj["geometry"] = gdf_proj.geometry.apply(lambda g: clip_to_boundary(g, land_boundary_proj))
     gdf_proj = gdf_proj[~gdf_proj.geometry.is_empty]
-    gdf_proj.to_file(cache_path, driver="GPKG")
+    _write_gpkg_atomic(gdf_proj, cache_path)
     return gdf_proj
 
 

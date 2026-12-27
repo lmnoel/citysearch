@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
 
 import geopandas as gpd
@@ -17,6 +19,13 @@ from citysearch.cache import DiskCache, stable_key
 from citysearch.config import CityConfig
 
 logger = logging.getLogger(__name__)
+
+
+MAX_OVERPASS_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MB raw JSON safety cap
+OVERPASS_MAXSIZE_BYTES = 33_554_432  # 32 MB server-side Overpass memory cap
+OVERPASS_TIMEOUT_S = 25
+
+ox.settings.http_user_agent = os.environ.get("CITYSEARCH_USER_AGENT", "citysearch-local-dev")
 
 
 class OverpassFetchError(RuntimeError):
@@ -55,8 +64,8 @@ def fetch_boundary(city: CityConfig, cache: DiskCache) -> tuple[gpd.GeoDataFrame
 
     boundary_wgs84 = gpd.GeoDataFrame({"geometry": [geom]}, geometry="geometry", crs="EPSG:4326")
     boundary_proj = boundary_wgs84.to_crs(city.crs)
-    cache.save_gdf(f"{city.id}_boundary_wgs84", key, boundary_wgs84)
-    cache.save_gdf(f"{city.id}_boundary", key, boundary_proj)
+    cache.save_gdf(f"{city.id}_boundary_wgs84", key, boundary_wgs84, persist_in_ephemeral=True)
+    cache.save_gdf(f"{city.id}_boundary", key, boundary_proj, persist_in_ephemeral=True)
     return boundary_wgs84, boundary_proj
 
 
@@ -74,7 +83,16 @@ def fetch_walk_graph(
         return cached
 
     logger.info("Fetching walk network for %s from OSMnx/Overpass...", city.name)
-    graph = ox.graph_from_polygon(polygon_wgs84, network_type="walk", simplify=True)
+    prev_mem = ox.settings.overpass_memory
+    prev_timeout = ox.settings.requests_timeout
+    try:
+        # Cold-start walk network can exceed the 32 MB per-query cap used for user OSM queries.
+        ox.settings.overpass_memory = None
+        ox.settings.requests_timeout = 120
+        graph = ox.graph_from_polygon(polygon_wgs84, network_type="walk", simplify=True)
+    finally:
+        ox.settings.overpass_memory = prev_mem
+        ox.settings.requests_timeout = prev_timeout
     graph_proj = ox.project_graph(graph, to_crs=city.crs)
     cache.save_graph(f"{city.id}_walk", key, graph_proj)
     logger.info("Fetched walk graph (%d nodes, %d edges)", len(graph_proj.nodes), len(graph_proj.edges))
@@ -105,7 +123,7 @@ def fetch_route_stop_features(
     bbox = f"{min_lat},{min_lon},{max_lat},{max_lon}"
 
     route_regex = "^(" + "|".join(re.escape(rt) for rt in route_types) + ")$"
-    clauses = [f'["route"~"{route_regex}"]']
+    clauses = [f'["route"~"{_escape_overpass_str(route_regex)}"]']
     if ref_regex:
         clauses.append(f'["ref"~"{_escape_overpass_str(ref_regex)}"]')
     if network:
@@ -113,7 +131,7 @@ def fetch_route_stop_features(
     selector = "".join(clauses)
 
     query = (
-        f"[out:json][timeout:30];"
+        f"[out:json][timeout:{OVERPASS_TIMEOUT_S}][maxsize:{OVERPASS_MAXSIZE_BYTES}];"
         f"relation{selector}({bbox})->.routes;"
         f"("
         f'node(r.routes:"stop");'
@@ -128,16 +146,26 @@ def fetch_route_stop_features(
 
     logger.info("Fetching route stop nodes (types=%s, refRegex=%s, network=%s)", route_types, ref_regex, network)
     try:
-        response = requests.post(
+        with requests.post(
             "https://overpass-api.de/api/interpreter",
             data={"data": query},
-            headers={"User-Agent": "citysearch-local-dev"},
-            timeout=35,
-        )
-        response.raise_for_status()
-        elements = response.json().get("elements", [])
+            headers={"User-Agent": os.environ.get("CITYSEARCH_USER_AGENT", "citysearch-local-dev")},
+            timeout=OVERPASS_TIMEOUT_S,
+            stream=True,
+        ) as response:
+            response.raise_for_status()
+            buf = bytearray()
+            for chunk in response.iter_content(chunk_size=65536):
+                buf.extend(chunk)
+                if len(buf) > MAX_OVERPASS_RESPONSE_BYTES:
+                    raise OverpassFetchError(
+                        f"Overpass route-stops response exceeded {MAX_OVERPASS_RESPONSE_BYTES} bytes cap"
+                    )
+        elements = json.loads(bytes(buf).decode("utf-8")).get("elements", [])
     except requests.exceptions.Timeout as exc:
         raise OverpassTimeoutError(f"Overpass route-stops query timed out: {exc}") from exc
+    except OverpassFetchError:
+        raise
     except (requests.exceptions.RequestException, ValueError) as exc:
         raise OverpassFetchError(f"Overpass route-stops query failed: {exc}") from exc
 
@@ -191,6 +219,8 @@ def fetch_tags_features(
     polygon_wgs84 = boundary_wgs84.geometry.union_all()
     logger.info("Fetching OSM features for tags=%s", tags)
     try:
+        ox.settings.overpass_memory = OVERPASS_MAXSIZE_BYTES
+        ox.settings.requests_timeout = OVERPASS_TIMEOUT_S
         features = ox.features_from_polygon(polygon_wgs84, tags=tags)
     except InsufficientResponseError:
         logger.info("No OSM features returned for tags=%s", tags)
@@ -235,7 +265,7 @@ def fetch_land_boundary(
     except InsufficientResponseError:
         logger.info("No coastline features found for %s; keeping admin boundary", city.name)
         result_gdf = gpd.GeoDataFrame({"geometry": [boundary_proj]}, geometry="geometry", crs=city.crs)
-        cache.save_gdf(f"{city.id}_land_boundary", key, result_gdf)
+        cache.save_gdf(f"{city.id}_land_boundary", key, result_gdf, persist_in_ephemeral=True)
         return boundary_proj
 
     coastline_proj = coastline.to_crs(city.crs)
@@ -292,5 +322,5 @@ def fetch_land_boundary(
         len(land_polys),
     )
     result_gdf = gpd.GeoDataFrame({"geometry": [land_geom]}, geometry="geometry", crs=city.crs)
-    cache.save_gdf(f"{city.id}_land_boundary", key, result_gdf)
+    cache.save_gdf(f"{city.id}_land_boundary", key, result_gdf, persist_in_ephemeral=True)
     return land_geom

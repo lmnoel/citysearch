@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -65,6 +67,19 @@ HAZARD_SOURCES: dict[HazardType, HazardSourceSpec] = {
 }
 
 
+def _write_gpkg_atomic(gdf: gpd.GeoDataFrame, cache_path: Path) -> None:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=cache_path.parent, suffix=".gpkg", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        gdf.to_file(tmp_path, driver="GPKG")
+        os.replace(tmp_path, cache_path)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def fetch_hazard_geometry(
     hazard_type: HazardType,
     city: CityConfig,
@@ -90,9 +105,11 @@ def fetch_hazard_geometry(
     all_features: list[dict] = []
     offset = 0
     page_size = 1000
+    max_pages = 20
 
+    user_agent = os.environ.get("CITYSEARCH_USER_AGENT", "citysearch-local-dev")
     logger.info("Fetching hazard layer '%s' from %s", hazard_type, spec.url)
-    while True:
+    for _ in range(max_pages):
         params: dict[str, str | int] = {
             "where": spec.where,
             "geometry": envelope,
@@ -108,7 +125,7 @@ def fetch_hazard_geometry(
             params["maxAllowableOffset"] = spec.max_allowable_offset
 
         try:
-            response = requests.get(spec.url, params=params, timeout=60)
+            response = requests.get(spec.url, params=params, headers={"User-Agent": user_agent}, timeout=25)
             response.raise_for_status()
             payload = response.json()
         except (requests.exceptions.RequestException, ValueError) as exc:
@@ -123,10 +140,12 @@ def fetch_hazard_geometry(
         if not payload.get("exceededTransferLimit") or len(features) < page_size:
             break
         offset += len(features)
+    else:
+        raise HazardFetchError(f"Hazard service pagination exceeded {max_pages} pages for {hazard_type}")
 
     if not all_features:
         empty = gpd.GeoDataFrame({"geometry": []}, geometry="geometry", crs=city.crs)
-        empty.to_file(cache_path, driver="GPKG")
+        _write_gpkg_atomic(empty, cache_path)
         return MultiPolygon(), 0
 
     gdf_4326 = gpd.GeoDataFrame.from_features(all_features, crs="EPSG:4326")
@@ -137,10 +156,10 @@ def fetch_hazard_geometry(
 
     if gdf_proj.empty:
         empty = gpd.GeoDataFrame({"geometry": []}, geometry="geometry", crs=city.crs)
-        empty.to_file(cache_path, driver="GPKG")
+        _write_gpkg_atomic(empty, cache_path)
         return MultiPolygon(), 0
 
-    gdf_proj.to_file(cache_path, driver="GPKG")
+    _write_gpkg_atomic(gdf_proj, cache_path)
     merged = extract_polygonal(union_all(gdf_proj.geometry.to_list(), grid_size=0.5))
     clipped = clip_to_boundary(merged, land_boundary_proj)
     logger.info(

@@ -23,6 +23,7 @@ from citysearch.config import CityConfig
 from citysearch.elevation import CityElevationDEM, ElevationFetchError, load_city_dem
 from citysearch.export import features_to_geojson_dict, geom_to_geojson_dict
 from citysearch.fog import fetch_fog_geometry
+from citysearch.gcs_cache import GCSCacheStore
 from citysearch.hazards import fetch_hazard_geometry
 from citysearch.geometry import (
     build_walk_node_index,
@@ -130,16 +131,30 @@ class CitySearchService:
 
     def __init__(self, city: CityConfig, cache_dir: Path) -> None:
         self.city = city
-        self.cache = DiskCache(cache_dir, refresh=False)
-        self._init_lock = threading.Lock()
+        self._ephemeral_compute = _env_flag("CITYSEARCH_EPHEMERAL_CACHE", False)
+        self._max_source_features = _env_int("CITYSEARCH_MAX_SOURCE_FEATURES", 25_000)
+        gcs_bucket = os.environ.get("CITYSEARCH_GCS_BUCKET", "").strip()
+        self._gcs: GCSCacheStore | None = GCSCacheStore(gcs_bucket) if gcs_bucket else None
+        self.cache = DiskCache(cache_dir, refresh=False, ephemeral=self._ephemeral_compute)
+
+        self._walk_lock = threading.Lock()
+        self._dem_lock = threading.Lock()
+        self._transit_lock = threading.Lock()
+        self._source_lock_pool = [threading.Lock() for _ in range(64)]
+
+        if self._gcs is not None:
+            self._gcs.pull_base_snapshot(self.cache.root)
+
         self._walk_graph: nx.MultiDiGraph | None = None
         self.boundary_wgs84, boundary_proj_gdf = fetch_boundary(city, self.cache)
         self.boundary_proj: BaseGeometry = extract_polygonal(boundary_proj_gdf.geometry.union_all())
         land_key = stable_key("land_boundary", city.place_query, city.crs, 10.0)
         cached_land = self.cache.load_gdf(f"{city.id}_land_boundary", land_key)
+        cold_base = False
         if cached_land is not None:
             self.land_boundary_proj = extract_polygonal(cached_land.geometry.union_all())
         else:
+            cold_base = True
             # Cold cache: walk-node density is required to distinguish SF land from ocean/bay polygons.
             wg = fetch_walk_graph(city, self.boundary_wgs84, self.cache)
             self._walk_graph = wg
@@ -152,6 +167,9 @@ class CitySearchService:
                     self.cache,
                 )
             )
+            if self._gcs is not None:
+                # Synchronous so Cloud Run CPU throttling cannot interrupt upload when permitted.
+                self._gcs.push_base_snapshot(self.cache.root)
         self.city_area_sqkm: float = self.land_boundary_proj.area / 1_000_000.0
         bounds_series = gpd.GeoSeries([self.land_boundary_proj], crs=city.crs).to_crs(city.export_crs)
         self.bounds_wgs84: list[float] = [round(float(v), 6) for v in bounds_series.total_bounds]
@@ -162,20 +180,18 @@ class CitySearchService:
         self._transit_graph: tuple[nx.DiGraph, set[int]] | None = None
 
         max_cached = _env_int("CITYSEARCH_MAX_CACHED_LAYERS", 64)
-        self._ephemeral_compute = _env_flag("CITYSEARCH_EPHEMERAL_CACHE", False)
-        self._max_source_features = _env_int("CITYSEARCH_MAX_SOURCE_FEATURES", 25_000)
-
         self._layer_cache: _LRUCache[tuple[BaseGeometry, int]] = _LRUCache(max_cached)
         self._geojson_cache: _LRUCache[tuple[dict, int, LayerStats]] = _LRUCache(max_cached)
-        self._source_geojson_cache: _LRUCache[dict] = _LRUCache(max_cached)
+        self._source_geojson_cache: _LRUCache[dict] = _LRUCache(min(max_cached, 24))
         self._composite_cache: _LRUCache[CompositeResponse] = _LRUCache(max_cached)
-        self._source_locks_guard = threading.Lock()
-        self._source_locks: dict[str, threading.Lock] = {}
 
         logger.info(
-            "CitySearchService ready for %s (%.2f km²; walk graph & DEM lazy-loaded)",
+            "CitySearchService ready for %s (%.2f km²; cold_base=%s, gcs=%s, ephemeral=%s)",
             city.name,
             self.city_area_sqkm,
+            cold_base,
+            bool(self._gcs),
+            self._ephemeral_compute,
         )
 
     @property
@@ -185,7 +201,7 @@ class CitySearchService:
     def _ensure_walk_graph(self) -> nx.MultiDiGraph:
         if self._walk_graph is not None:
             return self._walk_graph
-        with self._init_lock:
+        with self._walk_lock:
             if self._walk_graph is None:
                 self._walk_graph = fetch_walk_graph(self.city, self.boundary_wgs84, self.cache)
         return self._walk_graph
@@ -194,7 +210,7 @@ class CitySearchService:
         if self._undir_graph is not None:
             return self._undir_graph
         wg = self._ensure_walk_graph()
-        with self._init_lock:
+        with self._walk_lock:
             if self._undir_graph is None:
                 t0 = time.perf_counter()
                 self._undir_graph = ox.convert.to_undirected(wg)
@@ -210,7 +226,7 @@ class CitySearchService:
         if self._walk_node_index is not None:
             return self._walk_node_index
         wg = self._ensure_walk_graph()
-        with self._init_lock:
+        with self._walk_lock:
             if self._walk_node_index is None:
                 self._walk_node_index = build_walk_node_index(wg)
         return self._walk_node_index
@@ -218,7 +234,7 @@ class CitySearchService:
     def _ensure_dem(self) -> CityElevationDEM:
         if self._dem is not None:
             return self._dem
-        with self._init_lock:
+        with self._dem_lock:
             if self._dem is None:
                 self._dem = load_city_dem(self.city, self.land_boundary_proj, self.cache.root)
         return self._dem
@@ -228,7 +244,7 @@ class CitySearchService:
             return self._transit_graph
         wg = self._ensure_walk_graph()
         undir = self._ensure_undir_graph()
-        with self._init_lock:
+        with self._transit_lock:
             if self._transit_graph is None:
                 routes = load_or_build_transit_routes(self.city, self.bounds_wgs84, self.cache.root)
                 self._transit_graph = build_combined_transit_graph(wg, routes, undir=undir)
@@ -571,12 +587,8 @@ class CitySearchService:
         )
 
     def _get_source_lock(self, key: str) -> threading.Lock:
-        with self._source_locks_guard:
-            lock = self._source_locks.get(key)
-            if lock is None:
-                lock = threading.Lock()
-                self._source_locks[key] = lock
-            return lock
+        idx = int(key[:4], 16) % len(self._source_lock_pool)
+        return self._source_lock_pool[idx]
 
     def _load_osm_source_features(
         self,
@@ -584,37 +596,57 @@ class CitySearchService:
         min_area: float | None,
         route_stops,
     ) -> gpd.GeoDataFrame:
-        src_key = self._source_cache_key(tags, min_area, route_stops)
+        src_key = self._source_cache_key(tags, route_stops)
         # Deduplicate concurrent cold fetches (e.g., /api/layers/source + /api/layers).
         with self._get_source_lock(src_key):
-            frames: list[gpd.GeoDataFrame] = []
-            if tags:
-                tag_gdf = fetch_tags_features(
-                    city=self.city,
-                    tags=tags,
-                    boundary_wgs84=self.boundary_wgs84,
-                    cache=self.cache,
+            combined: gpd.GeoDataFrame | None = None
+            if self._gcs is not None:
+                cached_gcs = self._gcs.get_source_geojson(src_key)
+                if cached_gcs is not None:
+                    feats = cached_gcs.get("features") or []
+                    if not feats:
+                        return gpd.GeoDataFrame({"geometry": []}, geometry="geometry", crs=self.city.crs)
+                    combined = gpd.GeoDataFrame.from_features(feats, crs="EPSG:4326").to_crs(self.city.crs)
+
+            if combined is None:
+                frames: list[gpd.GeoDataFrame] = []
+                if tags:
+                    tag_gdf = fetch_tags_features(
+                        city=self.city,
+                        tags=tags,
+                        boundary_wgs84=self.boundary_wgs84,
+                        cache=self.cache,
+                    )
+                    if not tag_gdf.empty:
+                        frames.append(tag_gdf[["geometry"]])
+                if route_stops is not None:
+                    stop_gdf = fetch_route_stop_features(
+                        city=self.city,
+                        route_types=route_stops.routeTypes,
+                        ref_regex=route_stops.refRegex,
+                        network=route_stops.network,
+                        boundary_wgs84=self.boundary_wgs84,
+                        cache=self.cache,
+                    )
+                    if not stop_gdf.empty:
+                        frames.append(stop_gdf[["geometry"]])
+                if not frames:
+                    if self._gcs is not None:
+                        self._gcs.put_source_geojson_bytes(
+                            src_key,
+                            b'{"type":"FeatureCollection","features":[]}',
+                        )
+                    return gpd.GeoDataFrame({"geometry": []}, geometry="geometry", crs=self.city.crs)
+                combined = gpd.GeoDataFrame(
+                    pd.concat(frames, ignore_index=True),
+                    geometry="geometry",
+                    crs=self.city.crs,
                 )
-                if not tag_gdf.empty:
-                    frames.append(tag_gdf[["geometry"]])
-            if route_stops is not None:
-                stop_gdf = fetch_route_stop_features(
-                    city=self.city,
-                    route_types=route_stops.routeTypes,
-                    ref_regex=route_stops.refRegex,
-                    network=route_stops.network,
-                    boundary_wgs84=self.boundary_wgs84,
-                    cache=self.cache,
-                )
-                if not stop_gdf.empty:
-                    frames.append(stop_gdf[["geometry"]])
-            if not frames:
-                return gpd.GeoDataFrame({"geometry": []}, geometry="geometry", crs=self.city.crs)
-            combined = gpd.GeoDataFrame(
-                pd.concat(frames, ignore_index=True),
-                geometry="geometry",
-                crs=self.city.crs,
-            )
+                if self._gcs is not None:
+                    # Persist unsimplified unfiltered GeoJSON so area math stays exact and minAreaSqM cannot bust keys.
+                    raw_exact = combined[["geometry"]].to_crs("EPSG:4326").to_json(drop_id=True).encode("utf-8")
+                    self._gcs.put_source_geojson_bytes(src_key, raw_exact)
+
             if min_area is not None:
                 combined = combined[combined.geometry.area >= min_area].copy()
             if len(combined) > self._max_source_features:
@@ -626,7 +658,6 @@ class CitySearchService:
     def _source_cache_key(
         self,
         tags: dict,
-        min_area: float | None,
         route_stops,
     ) -> str:
         route_stops_key = (
@@ -639,20 +670,24 @@ class CitySearchService:
             else None
         )
         return stable_key(
-            "source_v1",
+            "source_v2",
             self.city.id,
             self.city.crs,
             tags,
             None,
-            min_area,
             route_stops_key,
         )
+
+    @staticmethod
+    def _source_geojson_cache_key(src_key: str, min_area: float | None) -> str:
+        return stable_key("source_gj_v1", src_key, min_area)
 
     def load_layer_source(self, req: LayerSourceRequest) -> LayerSourceResponse:
         t0 = time.perf_counter()
         min_area = round(req.minAreaSqM, 2) if req.minAreaSqM is not None and req.minAreaSqM > 0 else None
-        src_key = self._source_cache_key(req.tags, min_area, req.routeStops)
-        cached = self._source_geojson_cache.get(src_key)
+        src_key = self._source_cache_key(req.tags, req.routeStops)
+        gj_key = self._source_geojson_cache_key(src_key, min_area)
+        cached = self._source_geojson_cache.get(gj_key)
         if cached is not None:
             return LayerSourceResponse(
                 sourceFeatureCount=len(cached.get("features", [])),
@@ -661,7 +696,7 @@ class CitySearchService:
             )
         features_proj = self._load_osm_source_features(req.tags, min_area, req.routeStops)
         source_geojson = features_to_geojson_dict(features_proj, self.city)
-        self._source_geojson_cache.set(src_key, source_geojson)
+        self._source_geojson_cache.set(gj_key, source_geojson)
         return LayerSourceResponse(
             sourceFeatureCount=len(features_proj),
             computeMs=round((time.perf_counter() - t0) * 1000.0, 1),
@@ -688,7 +723,8 @@ class CitySearchService:
             if req.routeStops is not None
             else None
         )
-        src_key = self._source_cache_key(req.tags, min_area, req.routeStops)
+        src_key = self._source_cache_key(req.tags, req.routeStops)
+        gj_key = self._source_geojson_cache_key(src_key, min_area)
         layer_id = stable_key(
             "layer_v4",
             self.city.id,
@@ -707,7 +743,7 @@ class CitySearchService:
         if cached_entry is not None:
             geom_proj, source_count = cached_entry
             cached = True
-            if req.includeSourceGeometry and source_count > 0 and src_key not in self._source_geojson_cache:
+            if req.includeSourceGeometry and source_count > 0 and gj_key not in self._source_geojson_cache:
                 features_proj = self._load_osm_source_features(req.tags, min_area, req.routeStops)
         else:
             features_proj = self._load_osm_source_features(req.tags, min_area, req.routeStops)
@@ -751,14 +787,14 @@ class CitySearchService:
         geojson_dict, stats = self._export_layer_cached(layer_id, geom_proj, "positive")
         source_geojson: dict | None = None
         if req.includeSourceGeometry:
-            source_geojson = self._source_geojson_cache.get(src_key)
+            source_geojson = self._source_geojson_cache.get(gj_key)
             if source_geojson is None:
                 source_geojson = (
                     features_to_geojson_dict(features_proj, self.city)
                     if features_proj is not None and not features_proj.empty
                     else {"type": "FeatureCollection", "features": []}
                 )
-                self._source_geojson_cache.set(src_key, source_geojson)
+                self._source_geojson_cache.set(gj_key, source_geojson)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return LayerResponse(

@@ -141,6 +141,9 @@ def _resolve_source_nodes(
     return source_nodes
 
 
+MAX_RASTER_PIXELS = 4_000_000
+
+
 def _raster_buffer_segments(segments: list[BaseGeometry], edge_buffer_m: float, cell_m: float = 6.0) -> BaseGeometry:
     """Fast Euclidean buffer union over line segments using tight-bbox EDT + contourpy."""
     minx = min(s.bounds[0] for s in segments)
@@ -153,8 +156,14 @@ def _raster_buffer_segments(segments: list[BaseGeometry], edge_buffer_m: float, 
     maxx += pad
     maxy += pad
 
-    width = max(4, int(np.ceil((maxx - minx) / cell_m)))
-    height = max(4, int(np.ceil((maxy - miny) / cell_m)))
+    span_x = max(1.0, maxx - minx)
+    span_y = max(1.0, maxy - miny)
+    # Dynamically coarsen cell_m if the grid would exceed our pixel/RAM budget.
+    min_cell_for_budget = float(np.sqrt((span_x * span_y) / MAX_RASTER_PIXELS))
+    cell_m = max(cell_m, min_cell_for_budget)
+
+    width = max(4, int(np.ceil(span_x / cell_m)))
+    height = max(4, int(np.ceil(span_y / cell_m)))
 
     img = Image.new("1", (width, height), 0)
     draw = ImageDraw.Draw(img)
@@ -171,7 +180,7 @@ def _raster_buffer_segments(segments: list[BaseGeometry], edge_buffer_m: float, 
     if not mask.any():
         return MultiPolygon()
 
-    dist_m = ndimage.distance_transform_edt(~mask) * cell_m
+    dist_m = ndimage.distance_transform_edt(~mask).astype(np.float32) * np.float32(cell_m)
     # Slight sub-cell adjustment offsets the 1-px rasterized centerline width.
     threshold_m = max(0.5, edge_buffer_m - 0.15 * cell_m)
     z_south_up = np.flipud(dist_m)

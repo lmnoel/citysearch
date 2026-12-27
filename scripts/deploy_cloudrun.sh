@@ -1,24 +1,72 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Deploy CitySearch as a single scale-to-zero Cloud Run service.
+# Deploy CitySearch as a single scale-to-zero Cloud Run service with a persistent GCS cache bucket.
 # Required: GCP_PROJECT
 # Optional: GCP_REGION (default: us-west1), SERVICE_NAME (default: citysearch),
-#           ARTIFACT_REPO (default: citysearch), CUSTOM_DOMAIN (default: unset)
+#           ARTIFACT_REPO (default: citysearch), CACHE_BUCKET (default: <project>-citysearch-cache),
+#           CUSTOM_DOMAIN (default: unset), USER_AGENT (default: citysearch-web/0.1)
 
 : "${GCP_PROJECT:?Set GCP_PROJECT to your Google Cloud project ID}"
 GCP_REGION="${GCP_REGION:-us-west1}"
 SERVICE_NAME="${SERVICE_NAME:-citysearch}"
 ARTIFACT_REPO="${ARTIFACT_REPO:-citysearch}"
+CACHE_BUCKET="${CACHE_BUCKET:-${GCP_PROJECT}-citysearch-cache}"
 CUSTOM_DOMAIN="${CUSTOM_DOMAIN:-}"
+USER_AGENT="${USER_AGENT:-citysearch-web/0.1}"
+if [[ "${USER_AGENT}" == *,* ]]; then
+  echo "Error: USER_AGENT must not contain commas." >&2
+  exit 1
+fi
+SA_NAME="${SERVICE_NAME}-run"
+SA_EMAIL="${SA_NAME}@${GCP_PROJECT}.iam.gserviceaccount.com"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IMAGE="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT}/${ARTIFACT_REPO}/${SERVICE_NAME}:latest"
+GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || date +%Y%m%d%H%M%S)"
+IMAGE="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT}/${ARTIFACT_REPO}/${SERVICE_NAME}:${GIT_SHA}"
 
 command -v gcloud >/dev/null 2>&1 || {
   echo "Error: gcloud CLI is not installed." >&2
   exit 1
 }
+
+echo "Ensuring minimal-privilege service account '${SA_EMAIL}' exists..."
+if ! gcloud iam service-accounts describe "${SA_EMAIL}" --project="${GCP_PROJECT}" >/dev/null 2>&1; then
+  gcloud iam service-accounts create "${SA_NAME}" \
+    --project="${GCP_PROJECT}" \
+    --display-name="CitySearch Cloud Run runtime"
+fi
+
+echo "Ensuring private GCS cache bucket 'gs://${CACHE_BUCKET}' exists with 7-day source TTL..."
+if ! gcloud storage buckets describe "gs://${CACHE_BUCKET}" --project="${GCP_PROJECT}" >/dev/null 2>&1; then
+  gcloud storage buckets create "gs://${CACHE_BUCKET}" \
+    --project="${GCP_PROJECT}" \
+    --location="${GCP_REGION}" \
+    --uniform-bucket-level-access \
+    --public-access-prevention
+fi
+LIFECYCLE_FILE="$(mktemp)"
+trap 'rm -f "${LIFECYCLE_FILE}"' EXIT
+cat > "${LIFECYCLE_FILE}" <<'EOF'
+{
+  "rule": [
+    {
+      "action": { "type": "Delete" },
+      "condition": { "age": 7, "matchesPrefix": ["sources/"] }
+    }
+  ]
+}
+EOF
+gcloud storage buckets update "gs://${CACHE_BUCKET}" --lifecycle-file="${LIFECYCLE_FILE}"
+# Scope runtime SA: read-only on base/ (protects .gpickle trust boundary), write only on sources/.
+gcloud storage buckets add-iam-policy-binding "gs://${CACHE_BUCKET}" \
+  --member="serviceAccount:${SA_EMAIL}" \
+  --role="roles/storage.objectViewer" \
+  --condition="expression=resource.name.startsWith('projects/_/buckets/${CACHE_BUCKET}/objects/base/'),title=citysearch-read-base,description=Read-only access to base cache snapshot" >/dev/null
+gcloud storage buckets add-iam-policy-binding "gs://${CACHE_BUCKET}" \
+  --member="serviceAccount:${SA_EMAIL}" \
+  --role="roles/storage.objectAdmin" \
+  --condition="expression=resource.name.startsWith('projects/_/buckets/${CACHE_BUCKET}/objects/sources/'),title=citysearch-rw-sources,description=Read/write access to OSM source cache prefix only" >/dev/null
 
 echo "Ensuring Artifact Registry repository '${ARTIFACT_REPO}' exists in ${GCP_REGION}..."
 if ! gcloud artifacts repositories describe "${ARTIFACT_REPO}" \
@@ -31,23 +79,53 @@ if ! gcloud artifacts repositories describe "${ARTIFACT_REPO}" \
     --description="CitySearch container images"
 fi
 
+AR_POLICY_FILE="$(mktemp)"
+trap 'rm -f "${LIFECYCLE_FILE}" "${AR_POLICY_FILE}"' EXIT
+cat > "${AR_POLICY_FILE}" <<'EOF'
+[
+  {
+    "name": "delete-untagged-old",
+    "action": { "type": "Delete" },
+    "condition": { "tagState": "UNTAGGED", "olderThan": "604800s" }
+  },
+  {
+    "name": "delete-old-versions",
+    "action": { "type": "Delete" },
+    "condition": { "tagState": "ANY", "olderThan": "2592000s" }
+  },
+  {
+    "name": "keep-recent",
+    "action": { "type": "Keep" },
+    "mostRecentVersions": { "keepCount": 3 }
+  }
+]
+EOF
+gcloud artifacts repositories set-cleanup-policies "${ARTIFACT_REPO}" \
+  --project="${GCP_PROJECT}" \
+  --location="${GCP_REGION}" \
+  --policy="${AR_POLICY_FILE}" >/dev/null
+
 echo "Building and pushing ${IMAGE} via Cloud Build..."
 gcloud builds submit "${REPO_ROOT}" \
   --project="${GCP_PROJECT}" \
   --config="${REPO_ROOT}/cloudbuild.yaml" \
   --substitutions="_IMAGE=${IMAGE}"
 
-echo "Deploying Cloud Run service '${SERVICE_NAME}' (max-instances=1, min-instances=0)..."
+echo "Deploying Cloud Run service '${SERVICE_NAME}' (max-instances=1, min-instances=0, cpu=1, memory=2Gi)..."
 gcloud run deploy "${SERVICE_NAME}" \
   --project="${GCP_PROJECT}" \
   --region="${GCP_REGION}" \
   --image="${IMAGE}" \
+  --service-account="${SA_EMAIL}" \
   --allow-unauthenticated \
   --max-instances=1 \
   --min-instances=0 \
+  --cpu=1 \
+  --cpu-boost \
   --concurrency=4 \
   --memory=2Gi \
-  --timeout=60
+  --timeout=60 \
+  --update-env-vars="CITYSEARCH_GCS_BUCKET=${CACHE_BUCKET},CITYSEARCH_USER_AGENT=${USER_AGENT}"
 
 if [[ -n "${CUSTOM_DOMAIN}" ]]; then
   echo "Checking custom domain mapping for ${CUSTOM_DOMAIN}..."
@@ -70,3 +148,5 @@ SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" \
   --region="${GCP_REGION}" \
   --format='value(status.url)')"
 echo "Deployed: ${SERVICE_URL}"
+echo "Note: base/ in gs://${CACHE_BUCKET} is read-only to the Cloud Run SA. Pre-seed base/san_francisco_base_v1.tar.gz once with your deployer account to avoid cold Overpass/DEM fetches."
+echo "Reminder: configure a GCP Billing Budget alert in Cloud Console and a lifecycle rule on the Cloud Build staging bucket."
