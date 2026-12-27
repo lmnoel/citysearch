@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import gzip
 import io
+import json
 import logging
 import os
+import re
 import shutil
 import tarfile
 import tempfile
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from urllib.parse import quote
 
@@ -21,6 +25,10 @@ METADATA_TOKEN_URL = (
 GCS_JSON_API = "https://storage.googleapis.com"
 BASE_SNAPSHOT_OBJECT = "base/san_francisco_base_v1.tar.gz"
 MAX_TAR_BYTES = 400 * 1024 * 1024  # 400 MB extracted safety cap (incl. SF OSM SQLite store)
+MAX_LAYER_OBJ_BYTES = 4 * 1024 * 1024  # 4 MB gzipped cap per cached computed layer
+MAX_LAYER_DECOMPRESSED_BYTES = 32 * 1024 * 1024  # 32 MB decompressed cap per cached computed layer
+DEFAULT_MAX_LAYER_WRITES_PER_HOUR = 200
+_LAYER_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 
 
 def build_base_snapshot(cache_root: Path, out_path: Path) -> int:
@@ -63,11 +71,27 @@ class GCSCacheStore:
     accessible exclusively to the Cloud Run service account (trust boundary for .gpickle).
     """
 
-    def __init__(self, bucket: str) -> None:
+    def __init__(self, bucket: str, max_layer_writes_per_hour: int = DEFAULT_MAX_LAYER_WRITES_PER_HOUR) -> None:
         self.bucket = bucket.strip()
+        self.max_layer_writes_per_hour = max(0, max_layer_writes_per_hour)
         self._token_lock = threading.Lock()
         self._token: str | None = None
         self._token_expiry = 0.0
+        self._write_lock = threading.Lock()
+        self._write_times: deque[float] = deque()
+
+    def _allow_layer_write(self) -> bool:
+        if self.max_layer_writes_per_hour <= 0:
+            return False
+        now = time.monotonic()
+        cutoff = now - 3600.0
+        with self._write_lock:
+            while self._write_times and self._write_times[0] < cutoff:
+                self._write_times.popleft()
+            if len(self._write_times) >= self.max_layer_writes_per_hour:
+                return False
+            self._write_times.append(now)
+            return True
 
     def _get_token(self) -> str | None:
         now = time.monotonic()
@@ -209,3 +233,39 @@ class GCSCacheStore:
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
+
+    def get_computed_layer(self, layer_id: str) -> tuple[bytes, int] | None:
+        if not _LAYER_ID_RE.match(layer_id):
+            return None
+        raw = self.download_object(f"layers/{layer_id}.json.gz", max_bytes=MAX_LAYER_OBJ_BYTES)
+        if raw is None:
+            return None
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
+                decompressed = gz.read(MAX_LAYER_DECOMPRESSED_BYTES + 1)
+            if len(decompressed) > MAX_LAYER_DECOMPRESSED_BYTES:
+                logger.warning("GCS layer cache %s exceeded decompressed cap; ignoring", layer_id)
+                return None
+            payload = json.loads(decompressed.decode("utf-8"))
+            wkb_hex = str(payload["wkbHex"])
+            source_count = int(payload["sourceCount"])
+            return bytes.fromhex(wkb_hex), source_count
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("Failed to decode GCS layer cache %s: %s", layer_id, exc)
+            return None
+
+    def put_computed_layer(self, layer_id: str, wkb_bytes: bytes, source_count: int) -> bool:
+        if not _LAYER_ID_RE.match(layer_id):
+            return False
+        if not self._allow_layer_write():
+            logger.info("Skipping GCS layer upload for %s: hourly write budget reached (%d/hr)", layer_id, self.max_layer_writes_per_hour)
+            return False
+        raw = json.dumps({"sourceCount": source_count, "wkbHex": wkb_bytes.hex()}).encode("utf-8")
+        payload = gzip.compress(raw, compresslevel=5)
+        if len(payload) > MAX_LAYER_OBJ_BYTES:
+            logger.info("Skipping GCS upload for oversized layer %s (%.2f MB)", layer_id, len(payload) / 1024 / 1024)
+            return False
+        ok = self.upload_object(f"layers/{layer_id}.json.gz", payload, content_type="application/gzip")
+        if ok:
+            logger.info("Cached computed layer %s in GCS (%.0f KB)", layer_id, len(payload) / 1024)
+        return ok

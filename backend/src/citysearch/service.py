@@ -13,7 +13,7 @@ import geopandas as gpd
 import networkx as nx
 import osmnx as ox
 import pandas as pd
-from shapely import STRtree, difference, intersection, union_all
+from shapely import STRtree, difference, from_wkb, intersection, to_wkb, union_all
 from shapely.geometry import MultiPolygon, Point
 from shapely.geometry.base import BaseGeometry
 
@@ -133,7 +133,10 @@ class CitySearchService:
         self._ephemeral_compute = _env_flag("CITYSEARCH_EPHEMERAL_CACHE", False)
         self._max_source_features = _env_int("CITYSEARCH_MAX_SOURCE_FEATURES", 25_000)
         gcs_bucket = os.environ.get("CITYSEARCH_GCS_BUCKET", "").strip()
-        self._gcs: GCSCacheStore | None = GCSCacheStore(gcs_bucket) if gcs_bucket else None
+        writes_per_hr = _env_int("CITYSEARCH_GCS_LAYER_WRITES_PER_HOUR", 200)
+        self._gcs: GCSCacheStore | None = (
+            GCSCacheStore(gcs_bucket, max_layer_writes_per_hour=writes_per_hr) if gcs_bucket else None
+        )
         self.cache = DiskCache(cache_dir, refresh=False, ephemeral=self._ephemeral_compute)
 
         self._walk_lock = threading.Lock()
@@ -312,34 +315,45 @@ class CitySearchService:
 
     def _save_computed_layer(self, layer_id: str, geom_proj: BaseGeometry, source_count: int) -> None:
         self._layer_cache.set(layer_id, (geom_proj, source_count))
-        if self._ephemeral_compute:
-            return
-        gdf = (
-            gpd.GeoDataFrame({"geometry": []}, geometry="geometry", crs=self.city.crs)
-            if geom_proj.is_empty
-            else gpd.GeoDataFrame({"geometry": [geom_proj]}, geometry="geometry", crs=self.city.crs)
-        )
-        self.cache.save_gdf(self._layer_gpkg_name(), layer_id, gdf)
-        self._layer_meta_path(layer_id).write_text(
-            json.dumps({"layerId": layer_id, "sourceFeatureCount": source_count}),
-            encoding="utf-8",
-        )
+        if not self._ephemeral_compute:
+            gdf = (
+                gpd.GeoDataFrame({"geometry": []}, geometry="geometry", crs=self.city.crs)
+                if geom_proj.is_empty
+                else gpd.GeoDataFrame({"geometry": [geom_proj]}, geometry="geometry", crs=self.city.crs)
+            )
+            self.cache.save_gdf(self._layer_gpkg_name(), layer_id, gdf)
+            self._layer_meta_path(layer_id).write_text(
+                json.dumps({"layerId": layer_id, "sourceFeatureCount": source_count}),
+                encoding="utf-8",
+            )
+        # Uniform rule: cache every computed layer in GCS, bounded by hourly write budget, size cap, and lifecycle TTL.
+        if self._gcs is not None:
+            self._gcs.put_computed_layer(layer_id, to_wkb(geom_proj), source_count)
 
     def _load_computed_layer(self, layer_id: str) -> tuple[BaseGeometry, int] | None:
         mem = self._layer_cache.get(layer_id)
         if mem is not None:
             return mem
-        if self._ephemeral_compute:
-            return None
-        meta_path = self._layer_meta_path(layer_id)
-        gdf = self.cache.load_gdf(self._layer_gpkg_name(), layer_id)
-        if gdf is None or not meta_path.exists():
-            return None
-        geom_proj = MultiPolygon() if gdf.empty else extract_polygonal(gdf.geometry.union_all())
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        source_count = int(meta.get("sourceFeatureCount", 0))
-        self._layer_cache.set(layer_id, (geom_proj, source_count))
-        return geom_proj, source_count
+        if not self._ephemeral_compute:
+            meta_path = self._layer_meta_path(layer_id)
+            gdf = self.cache.load_gdf(self._layer_gpkg_name(), layer_id)
+            if gdf is not None and meta_path.exists():
+                geom_proj = MultiPolygon() if gdf.empty else extract_polygonal(gdf.geometry.union_all())
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                source_count = int(meta.get("sourceFeatureCount", 0))
+                self._layer_cache.set(layer_id, (geom_proj, source_count))
+                return geom_proj, source_count
+        if self._gcs is not None:
+            hit = self._gcs.get_computed_layer(layer_id)
+            if hit is not None:
+                wkb_bytes, source_count = hit
+                try:
+                    geom_proj = extract_polygonal(from_wkb(wkb_bytes))
+                    self._layer_cache.set(layer_id, (geom_proj, source_count))
+                    return geom_proj, source_count
+                except ValueError as exc:
+                    logger.warning("Invalid WKB in GCS layer cache %s: %s", layer_id, exc)
+        return None
 
     def _stats(self, geom_proj: BaseGeometry, feature_count: int) -> LayerStats:
         area_sqkm = geom_proj.area / 1_000_000.0
