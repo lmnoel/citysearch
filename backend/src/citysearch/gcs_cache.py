@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import gzip
 import io
-import json
 import logging
 import os
 import shutil
@@ -23,8 +21,6 @@ METADATA_TOKEN_URL = (
 GCS_JSON_API = "https://storage.googleapis.com"
 BASE_SNAPSHOT_OBJECT = "base/san_francisco_base_v1.tar.gz"
 MAX_TAR_BYTES = 400 * 1024 * 1024  # 400 MB extracted safety cap (incl. SF OSM SQLite store)
-MAX_SOURCE_OBJ_BYTES = 16 * 1024 * 1024  # 16 MB gzipped safety cap
-MAX_SOURCE_DECOMPRESSED_BYTES = 64 * 1024 * 1024  # 64 MB decompressed safety cap
 
 
 def build_base_snapshot(cache_root: Path, out_path: Path) -> int:
@@ -213,32 +209,3 @@ class GCSCacheStore:
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
-
-    def get_source_geojson(self, src_key: str) -> dict | None:
-        raw = self.download_object(f"sources/{src_key}.json.gz", max_bytes=MAX_SOURCE_OBJ_BYTES)
-        if raw is None:
-            return None
-        try:
-            with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
-                decompressed = gz.read(MAX_SOURCE_DECOMPRESSED_BYTES + 1)
-            if len(decompressed) > MAX_SOURCE_DECOMPRESSED_BYTES:
-                logger.warning(
-                    "GCS source cache %s exceeded %d bytes decompressed cap; ignoring",
-                    src_key,
-                    MAX_SOURCE_DECOMPRESSED_BYTES,
-                )
-                return None
-            return json.loads(decompressed.decode("utf-8"))
-        except (OSError, ValueError) as exc:
-            logger.warning("Failed to decode GCS source cache %s: %s", src_key, exc)
-            return None
-
-    def put_source_geojson_bytes(self, src_key: str, raw_bytes: bytes) -> None:
-        payload = gzip.compress(raw_bytes, compresslevel=5)
-        if len(payload) > MAX_SOURCE_OBJ_BYTES:
-            logger.info("Skipping GCS upload for oversized source %s (%.1f MB)", src_key, len(payload) / 1024 / 1024)
-            return
-        self.upload_object(f"sources/{src_key}.json.gz", payload, content_type="application/gzip")
-
-    def put_source_geojson(self, src_key: str, geojson_dict: dict) -> None:
-        self.put_source_geojson_bytes(src_key, json.dumps(geojson_dict).encode("utf-8"))

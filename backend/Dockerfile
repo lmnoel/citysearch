@@ -23,6 +23,8 @@ RUN useradd --create-home --shell /bin/sh citysearch \
 
 USER citysearch
 
+RUN /app/backend/.venv/bin/python -c "import osmium; from citysearch.api import create_app; assert create_app() is not None; print('Smoke test OK')"
+
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \

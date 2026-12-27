@@ -37,7 +37,7 @@ if ! gcloud iam service-accounts describe "${SA_EMAIL}" --project="${GCP_PROJECT
     --display-name="CitySearch Cloud Run runtime"
 fi
 
-echo "Ensuring private GCS cache bucket 'gs://${CACHE_BUCKET}' exists with 7-day source TTL..."
+echo "Ensuring private GCS cache bucket 'gs://${CACHE_BUCKET}' exists (read-only base/ for runtime SA)..."
 if ! gcloud storage buckets describe "gs://${CACHE_BUCKET}" --project="${GCP_PROJECT}" >/dev/null 2>&1; then
   gcloud storage buckets create "gs://${CACHE_BUCKET}" \
     --project="${GCP_PROJECT}" \
@@ -45,28 +45,11 @@ if ! gcloud storage buckets describe "gs://${CACHE_BUCKET}" --project="${GCP_PRO
     --uniform-bucket-level-access \
     --public-access-prevention
 fi
-LIFECYCLE_FILE="$(mktemp)"
-trap 'rm -f "${LIFECYCLE_FILE}"' EXIT
-cat > "${LIFECYCLE_FILE}" <<'EOF'
-{
-  "rule": [
-    {
-      "action": { "type": "Delete" },
-      "condition": { "age": 7, "matchesPrefix": ["sources/"] }
-    }
-  ]
-}
-EOF
-gcloud storage buckets update "gs://${CACHE_BUCKET}" --lifecycle-file="${LIFECYCLE_FILE}"
-# Scope runtime SA: read-only on base/ (protects .gpickle trust boundary), write only on sources/.
+# Runtime SA only reads base/ (OSM SQLite store, walk graph, DEM, hazards, fog, canopy).
 gcloud storage buckets add-iam-policy-binding "gs://${CACHE_BUCKET}" \
   --member="serviceAccount:${SA_EMAIL}" \
   --role="roles/storage.objectViewer" \
   --condition="expression=resource.name.startsWith('projects/_/buckets/${CACHE_BUCKET}/objects/base/'),title=citysearch-read-base,description=Read-only access to base cache snapshot" >/dev/null
-gcloud storage buckets add-iam-policy-binding "gs://${CACHE_BUCKET}" \
-  --member="serviceAccount:${SA_EMAIL}" \
-  --role="roles/storage.objectAdmin" \
-  --condition="expression=resource.name.startsWith('projects/_/buckets/${CACHE_BUCKET}/objects/sources/'),title=citysearch-rw-sources,description=Read/write access to OSM source cache prefix only" >/dev/null
 
 echo "Ensuring Artifact Registry repository '${ARTIFACT_REPO}' exists in ${GCP_REGION}..."
 if ! gcloud artifacts repositories describe "${ARTIFACT_REPO}" \
@@ -80,7 +63,7 @@ if ! gcloud artifacts repositories describe "${ARTIFACT_REPO}" \
 fi
 
 AR_POLICY_FILE="$(mktemp)"
-trap 'rm -f "${LIFECYCLE_FILE}" "${AR_POLICY_FILE}"' EXIT
+trap 'rm -f "${AR_POLICY_FILE}"' EXIT
 cat > "${AR_POLICY_FILE}" <<'EOF'
 [
   {

@@ -45,6 +45,8 @@ RUN useradd --create-home --shell /usr/sbin/nologin citysearch \
 
 USER citysearch
 
+RUN /app/backend/.venv/bin/python -c "import pathlib, osmium; from citysearch.api import create_app; assert pathlib.Path('/app/frontend/dist/index.html').is_file(); assert create_app() is not None; print('Smoke test OK')"
+
 EXPOSE 8080
 
 CMD ["sh", "-c", "exec /app/backend/.venv/bin/uvicorn --factory citysearch.api:create_app --host 0.0.0.0 --port \"${PORT:-8080}\" --no-server-header --timeout-keep-alive 15 --limit-concurrency 12"]
