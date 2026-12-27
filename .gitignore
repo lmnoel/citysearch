@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+
+# Node / Vite
+node_modules/
+frontend/dist/
+*.local
+
+# Generated data & OSM cache
+data/cache/
+frontend/public/data/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+
+# Local notes
+brief.txt

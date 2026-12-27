@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CitySearch — Spatial Filter Explorer</title>
+  </head>
+  <body>
+    <div id="map"></div>
+    <nav id="presets-bar" class="presets-bar" aria-label="Preset filters">
+      <div class="presets-header-row">
+        <span class="section-label presets-title-inline">Presets</span>
+        <div id="preset-featured" class="preset-featured"></div>
+        <button
+          id="presets-toggle-btn"
+          class="presets-toggle-btn"
+          type="button"
+          aria-expanded="false"
+          aria-controls="preset-list"
+        >
+          <span id="presets-toggle-label">All</span>
+          <span id="presets-toggle-chevron" class="presets-chevron" aria-hidden="true">▴</span>
+        </button>
+      </div>
+      <div id="preset-list" class="preset-list" hidden></div>
+    </nav>
+    <aside id="panel" class="panel" aria-label="Layer controls">
+      <header class="panel-header">
+        <div>
+          <h1 class="panel-title">CitySearch</h1>
+          <p id="city-subtitle" class="panel-subtitle">Connecting to backend…</p>
+        </div>
+        <button id="fit-bounds-btn" class="icon-btn" type="button" title="Fit to San Francisco" aria-label="Fit to San Francisco">
+          ⌖
+        </button>
+      </header>
+
+      <div id="panel-body" class="panel-body">
+        <div id="global-error" class="error-banner" hidden></div>
+
+        <section class="section">
+          <div class="section-header-row">
+            <span id="builder-heading" class="section-label">Add layer</span>
+            <button id="builder-toggle-btn" class="link-btn" type="button">Hide</button>
+          </div>
+          <form id="layer-form" class="builder-form">
+            <div class="source-bar">
+              <span class="field-label">Layer type</span>
+              <div class="segmented segmented-source" role="group" aria-label="Layer source">
+                <button type="button" class="seg-btn active" data-kind="osm">OSM</button>
+                <button type="button" class="seg-btn" data-kind="point">Location</button>
+                <button type="button" class="seg-btn" data-kind="elevation">Elevation</button>
+                <button type="button" class="seg-btn" data-kind="environmental">Environmental</button>
+                <button type="button" class="seg-btn" data-kind="hazard">Hazards</button>
+              </div>
+            </div>
+
+            <div class="field-row">
+              <div id="name-field" class="field">
+                <label class="field-label" for="layer-name-input">Name</label>
+                <input id="layer-name-input" class="text-input" type="text" placeholder="Auto-generated if blank" />
+              </div>
+              <div class="field">
+                <span class="field-label">Role</span>
+                <div class="segmented" role="group" aria-label="Layer role">
+                  <button type="button" class="seg-btn active" data-role="include">Include</button>
+                  <button type="button" class="seg-btn" data-role="exclude">Exclude</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="osm-fields" class="field-group">
+              <div class="field-row">
+                <div class="field">
+                  <span class="field-label">Distance mode <button type="button" class="info-tip" data-tip="Radius: straight-line meters. Walk: 4.8 km/h along streets, paths, and stairs (flat speed, from park/building edges). Transit (approx., no live schedules): 4 min wait per boarding/transfer; bus 14 km/h (24 in bus lanes, 55 on freeways), Muni Metro 16 km/h surface / 38 in tunnels, streetcar/cable car 12, BART 50, Caltrain 55." aria-label="About distance mode and speed assumptions">?</button></span>
+                  <div class="segmented segmented-3" role="group" aria-label="Distance mode">
+                    <button type="button" class="seg-btn active" data-mode="radius">Radius</button>
+                    <button type="button" class="seg-btn" data-mode="network">Walk</button>
+                    <button type="button" class="seg-btn" data-mode="transit">Transit</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label id="distance-label" class="field-label" for="distance-input">Distance (m)</label>
+                  <input id="distance-input" class="text-input" type="number" min="1" max="5000" step="1" value="400" />
+                </div>
+              </div>
+
+              <div class="field">
+                <div class="field-label-row">
+                  <span class="field-label">OSM tags <span class="hint">(OR across rows)</span> <button type="button" class="info-tip" data-tip="Matches places that have any of the tags you list. Adding more rows or values broadens the search — new large searches can take 10–30 seconds the first time." aria-label="About OSM tags">?</button></span>
+                  <button id="add-tag-row-btn" class="link-btn" type="button">+ Add tag</button>
+                </div>
+                <div id="tag-rows" class="tag-rows"></div>
+                <p class="field-hint">Browse tags: <a class="source-link" href="https://wiki.openstreetmap.org/wiki/Map_features" target="_blank" rel="noopener noreferrer">OSM Map Features</a> · <a class="source-link" href="https://taginfo.openstreetmap.org/keys" target="_blank" rel="noopener noreferrer">Taginfo (complete list)</a></p>
+              </div>
+
+              <details id="advanced-osm-details" class="advanced-details">
+                <summary id="advanced-osm-summary" class="advanced-summary">Advanced filters</summary>
+                <div class="advanced-body">
+                  <div class="field">
+                    <label class="field-label" for="min-area-input">Min area (m²) <span class="hint">(optional)</span> <button type="button" class="info-tip" data-tip="Ignores small areas below this size (5,000 m² is about 1.2 acres — useful for skipping tiny pocket parks). Also skips places mapped only as pins or lines." aria-label="About minimum area">?</button></label>
+                    <input id="min-area-input" class="text-input" type="number" min="0" max="10000000" step="1" placeholder="No min" />
+                  </div>
+
+                  <div id="edge-buffer-field" class="field">
+                    <label class="field-label" for="edge-buffer-input">Walk edge buffer (m) <span class="hint">(default 30m)</span> <button type="button" class="info-tip" data-tip="How wide to shade around each reachable street. About 30m covers the buildings facing that street; higher values can spill onto blocks you can't actually walk to." aria-label="About walk edge buffer">?</button></label>
+                    <input id="edge-buffer-input" class="text-input" type="number" min="5" max="100" step="1" value="30" />
+                  </div>
+
+                  <div class="field-group">
+                    <span class="field-label">Also include transit route stops <span class="hint">(optional)</span></span>
+                    <div class="field-row">
+                      <div class="field">
+                        <label class="field-label" for="route-types-input">Transit types</label>
+                        <input id="route-types-input" class="text-input" type="text" autocomplete="off" placeholder="bus, trolleybus" />
+                      </div>
+                      <div class="field">
+                        <label class="field-label" for="route-network-input">Network</label>
+                        <input id="route-network-input" class="text-input" type="text" autocomplete="off" placeholder="e.g. Muni" />
+                      </div>
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="route-ref-regex-input">Route filter <span class="hint">(optional pattern)</span> <button type="button" class="info-tip" data-tip="Optional pattern to match route numbers. For example, (R|X)$ matches routes ending in R or X, like Muni's 5R, 14R, 38R, 8AX, and 8BX." aria-label="About route filter">?</button></label>
+                      <input id="route-ref-regex-input" class="text-input" type="text" placeholder="e.g. (R|X)$" />
+                    </div>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <div id="elevation-fields" class="field-group" hidden>
+              <div class="field-row">
+                <div class="field">
+                  <label class="field-label" for="elev-min-input">Min elevation (m)</label>
+                  <input id="elev-min-input" class="text-input" type="number" min="-50" max="1000" step="1" placeholder="No min" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="elev-max-input">Max elevation (m)</label>
+                  <input id="elev-max-input" class="text-input" type="number" min="-50" max="1000" step="1" placeholder="No max" />
+                </div>
+              </div>
+              <p id="elev-range-hint" class="field-hint">Meters above sea level (Terrarium DEM). Leave either blank for open-ended.</p>
+            </div>
+
+            <div id="environmental-fields" class="field-group" hidden>
+              <div class="field">
+                <span class="field-label">Environmental layer</span>
+                <div id="env-radio-group" class="hazard-radio-group" role="radiogroup" aria-label="Environmental layer type">
+                  <label class="hazard-radio">
+                    <input type="radio" name="env-type" value="fog" checked />
+                    <span>Summertime fog hours</span>
+                  </label>
+                  <label class="hazard-radio">
+                    <input type="radio" name="env-type" value="canopy" />
+                    <span>Tree canopy cover</span>
+                  </label>
+                </div>
+              </div>
+
+              <div id="env-fog-fields" class="field-group">
+                <div class="field">
+                  <span class="field-label">Daily average fog hours</span>
+                  <div id="fog-checkbox-group" class="hazard-radio-group" role="group" aria-label="Summertime fog hour bands">
+                    <label class="hazard-radio">
+                      <input type="checkbox" name="fog-band" value="low" checked />
+                      <span>5–7.5 hrs/day <span class="hint">(sunniest)</span></span>
+                    </label>
+                    <label class="hazard-radio">
+                      <input type="checkbox" name="fog-band" value="moderate" />
+                      <span>7.5–10 hrs/day <span class="hint">(moderate)</span></span>
+                    </label>
+                    <label class="hazard-radio">
+                      <input type="checkbox" name="fog-band" value="high" />
+                      <span>10+ hrs/day <span class="hint">(foggiest)</span></span>
+                    </label>
+                  </div>
+                </div>
+                <p class="field-hint">Average daily fog cover from June–September (1999–2009). Source: <a class="source-link" href="https://doi.org/10.1002/2015EA000119" target="_blank" rel="noopener noreferrer">Torregrosa et al. (2016)</a></p>
+              </div>
+
+              <div id="env-canopy-fields" class="field-group" hidden>
+                <div class="field-row">
+                  <div class="field">
+                    <label class="field-label" for="canopy-min-input">Min canopy (%)</label>
+                    <input id="canopy-min-input" class="text-input" type="number" min="0" max="100" step="1" placeholder="No min" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="canopy-max-input">Max canopy (%)</label>
+                    <input id="canopy-max-input" class="text-input" type="number" min="0" max="100" step="1" placeholder="No max" />
+                  </div>
+                </div>
+                <p class="field-hint">Percent of census tract covered by trees (includes street, park, and yard trees; SF tracts range 0.5–51%, median ~7%). Leave either blank for open-ended. Source: <a class="source-link" href="https://www.arcgis.com/home/item.html?id=838ff3c888494bc3b823e1d21ebc2c25" target="_blank" rel="noopener noreferrer">CAL FIRE / USFS (2022)</a></p>
+              </div>
+            </div>
+
+            <div id="hazard-fields" class="field-group" hidden>
+              <div class="field">
+                <span class="field-label">Hazard type</span>
+                <div id="hazard-radio-group" class="hazard-radio-group" role="radiogroup" aria-label="Hazard type">
+                  <label class="hazard-radio">
+                    <input type="radio" name="hazard-type" value="liquefaction" checked />
+                    <span>Earthquake liquefaction <span class="hint">(CGS)</span></span>
+                  </label>
+                  <label class="hazard-radio">
+                    <input type="radio" name="hazard-type" value="landslide" />
+                    <span>Earthquake landslide <span class="hint">(CGS)</span></span>
+                  </label>
+                  <label class="hazard-radio">
+                    <input type="radio" name="hazard-type" value="tsunami" />
+                    <span>Tsunami hazard area <span class="hint">(CGS / Cal OES)</span></span>
+                  </label>
+                  <label class="hazard-radio">
+                    <input type="radio" name="hazard-type" value="flood" />
+                    <span>100-year flood zone <span class="hint">(FEMA)</span></span>
+                  </label>
+                </div>
+              </div>
+              <p id="hazard-desc-hint" class="field-hint"></p>
+            </div>
+
+            <div id="point-fields" class="field-group" hidden>
+              <div class="field">
+                <label class="field-label" for="pin-address-input">Address or place</label>
+                <input id="pin-address-input" class="text-input" type="text" autocomplete="off" placeholder="e.g. 1600 Market St or Ferry Building" />
+              </div>
+              <button id="pick-pin-btn" class="secondary-btn pick-pin-btn" type="button">
+                Drop pin on map
+              </button>
+              <div class="field-row">
+                <div class="field">
+                  <label class="field-label" for="pin-lat-input">Latitude</label>
+                  <input id="pin-lat-input" class="text-input" type="number" step="any" placeholder="37.7749" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="pin-lon-input">Longitude</label>
+                  <input id="pin-lon-input" class="text-input" type="number" step="any" placeholder="-122.4194" />
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <span class="field-label">Distance mode <button type="button" class="info-tip" data-tip="Radius: straight-line meters. Walk: 4.8 km/h along streets, paths, and stairs. Transit (approx., no live schedules): 4 min wait per boarding/transfer; bus 14 km/h (24 in bus lanes, 55 on freeways), Muni Metro 16 km/h surface / 38 in tunnels, streetcar/cable car 12, BART 50, Caltrain 55." aria-label="About location distance mode and speed assumptions">?</button></span>
+                  <div class="segmented segmented-3" role="group" aria-label="Location distance mode">
+                    <button type="button" class="seg-btn active" data-point-mode="radius">Radius</button>
+                    <button type="button" class="seg-btn" data-point-mode="network">Walk</button>
+                    <button type="button" class="seg-btn" data-point-mode="transit">Transit</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label id="pin-distance-label" class="field-label" for="pin-distance-input">Distance (m)</label>
+                  <input id="pin-distance-input" class="text-input" type="number" min="1" max="10000" step="1" value="800" />
+                </div>
+              </div>
+              <details id="advanced-point-details" class="advanced-details">
+                <summary class="advanced-summary">Advanced filters</summary>
+                <div class="advanced-body">
+                  <div id="pin-edge-buffer-field" class="field">
+                    <label class="field-label" for="pin-edge-buffer-input">Walk edge buffer (m) <span class="hint">(default 30m)</span></label>
+                    <input id="pin-edge-buffer-input" class="text-input" type="number" min="5" max="100" step="1" value="30" />
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <div id="form-error" class="error-banner" hidden></div>
+
+            <div class="form-actions">
+              <button id="submit-layer-btn" class="primary-btn" type="submit">Add layer</button>
+              <button id="cancel-edit-btn" class="secondary-btn" type="button" hidden>Cancel</button>
+            </div>
+          </form>
+        </section>
+
+        <section class="section">
+          <div class="section-label">Result</div>
+          <div id="composite-card"></div>
+        </section>
+
+        <section class="section">
+          <div class="section-header-row">
+            <span id="layers-heading" class="section-label">Active layers (0)</span>
+            <div class="card-actions">
+              <button id="toggle-all-layers-btn" class="link-btn" type="button" hidden>Hide all</button>
+              <button id="clear-layers-btn" class="link-btn danger-link" type="button" hidden>Clear all</button>
+            </div>
+          </div>
+          <div id="layer-list" class="layer-list"></div>
+        </section>
+      </div>
+
+      <footer id="panel-footer" class="panel-footer"></footer>
+    </aside>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
