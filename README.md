@@ -71,7 +71,7 @@ Transit and walk travel times are rough estimates meant for comparing neighborho
 
 ## Data sources
 
-- **[OpenStreetMap](https://www.openstreetmap.org/)** — parks, cafes, groceries, bike lanes, roads, transit stops, and the walking/transit network
+- **[OpenStreetMap](https://www.openstreetmap.org/)** — parks, cafes, groceries, bike lanes, roads, transit stops, and the walking/transit network (indexed locally from the [BBBike San Francisco extract](https://download.bbbike.org/osm/bbbike/SanFrancisco/SanFrancisco.osm.pbf) so searches stay fast and don't depend on live public servers)
 - **[Terrarium terrain tiles](https://github.com/tilezen/joerd/blob/master/docs/formats.md#terrarium)** — elevation data (via AWS Open Data)
 - **[Summertime fog (Torregrosa et al., 2016)](https://doi.org/10.1002/2015EA000119)** — June–September average daily fog hours (1999–2009)
 - **[CAL FIRE / USFS Urban Tree Canopy (2022)](https://www.arcgis.com/home/item.html?id=838ff3c888494bc3b823e1d21ebc2c25)** — census-tract tree canopy cover
@@ -118,9 +118,18 @@ Run the deployment script with your GCP project ID (optional `CUSTOM_DOMAIN` map
 GCP_PROJECT=your-project-id ./scripts/deploy_cloudrun.sh
 # Or with a custom domain:
 GCP_PROJECT=your-project-id CUSTOM_DOMAIN=your-domain.com ./scripts/deploy_cloudrun.sh
+
+# Pre-seed the base San Francisco map cache once from your local data/cache/
+GCP_PROJECT=your-project-id ./scripts/seed_gcs_base.sh
 ```
 
-This builds `Dockerfile.cloudrun` (via `cloudbuild.yaml`) and deploys a single Cloud Run service with `--max-instances=1 --min-instances=0 --concurrency=4 --memory=2Gi --timeout=60`. It honors `$PORT`, serves the built frontend with security headers, disables `/docs` / `/openapi.json`, caps in-memory LRU caches, skips writing computed layers to tmpfs RAM, and limits overly broad OSM queries. Set a Google Cloud Billing Budget alert to monitor usage.
+This builds `Dockerfile.cloudrun` (via `cloudbuild.yaml`, including a build-time smoke test) and deploys a single Cloud Run service capped at **1 instance** (both revision-level `--max-instances=1` and service-level `--max=1`), with `--min-instances=0 --concurrency=4 --cpu=1 --memory=2Gi --timeout=60`. It honors `$PORT`, serves the built frontend with security headers, disables `/docs` / `/openapi.json`, caps in-memory caches, and limits overly broad OSM queries.
+
+A private Google Cloud Storage bucket stores:
+- **`base/`** (read-only to Cloud Run) — the base San Francisco snapshot (walk network, elevation, transit, hazards, fog, tree canopy, and local OpenStreetMap search index) uploaded via `scripts/seed_gcs_base.sh`.
+- **`layers/`** (write-once, 7-day auto-delete) — computed filter layers cached across restarts, capped by size and hourly write limits so costs stay bounded.
+
+Set a Google Cloud Billing Budget alert to monitor usage, and add a short lifecycle rule on the Cloud Build staging bucket.
 
 Local development and `docker compose up` have zero cloud dependencies — no GCP account, keys, or remote services are required.
 

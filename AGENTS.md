@@ -12,6 +12,8 @@ San Francisco spatial filter explorer (`backend/`, `api/`, `frontend/`, `data/ca
   ```
 - **API shape:** Keep the 7 unified endpoints (`/api/health`, `POST /api/layers` discriminated on `kind`: `osm | point | elevation | fog | canopy | hazard`, `POST /api/layers/source`, `POST /api/composites`, `GET /api/osm/keys`, `GET /api/osm/values`, `GET /api/geocode`).
 - **Two-phase OSM loading:** Render raw features immediately via `POST /api/layers/source` while `POST /api/layers` (`includeSourceGeometry: false`) computes the shaded area.
+- **No bimodal behaviors:** Keep local dev and production on the same code and data paths (e.g., both query the local SF OSM store rather than calling Overpass in one environment), and apply caching rules uniformly across all layers — do not introduce preset-only paths or unapproved thresholds (like skipping fast layers) unless explicitly asked.
+- **Local OSM store:** Query all OSM tags and `routeStops` from `osm_store.py` (`data/cache/osm/san_francisco_osm_v1.sqlite`), not runtime Overpass. Keep `osmium` lazy-imported inside `build_osm_store()` so querying never loads it, and keep `libexpat1` installed in Docker images (`Dockerfile.cloudrun`, `backend/Dockerfile`).
 - **Stateless backend:** Never persist user state on the server — all user state stays in browser `localStorage`. Backend disk caches are strictly transparent and disposable.
 
 ## Code & UX Rules
@@ -41,7 +43,8 @@ San Francisco spatial filter explorer (`backend/`, `api/`, `frontend/`, `data/ca
 ## Performance & Caching
 
 - Keep `walk_graph` (`.gpickle` + GraphML) and `DEM` lazy-loaded with background warmup (`warm_in_background()`) so `/api/health` responds immediately.
-- Reuse cached `undir` graph, polygon `STRtree` node index, exported GeoJSON dicts, source GeoJSON dicts, and composites — never call `ox.convert.to_undirected()` per request.
+- Persist and reuse the cached `undir` graph (`_walk_undir_<key>.gpickle` via `save_graph_pickle_only`), `STRtree` node index, exported GeoJSON dicts, source GeoJSON dicts, and composites — avoid `ox.convert.to_undirected()` on the request path.
+- **Cloud Run & GCS cache:** `base/` is read-only to the runtime SA (seeded from local cache via `scripts/seed_gcs_base.sh`, protecting the `.gpickle` trust boundary). Computed layers cache uniformly in `layers/{layer_id}.json.gz` as exact `EPSG:26910` WKB hex (no pickle), bounded by `200` writes/hour, `4 MB` compressed / `32 MB` decompressed, 7-day lifecycle TTL, and write-once IAM (`objectViewer` + `objectCreator` on `layers/` only).
 - Use tight-bbox `scipy` EDT + `contourpy` (`_raster_buffer_segments`) for large walk-edge buffers rather than mass Shapely `union_all`.
 - Keep existing disk cache keys stable (`layer_v4`, `custom_features`) unless intentionally invalidating cached layers.
 
@@ -50,4 +53,6 @@ San Francisco spatial filter explorer (`backend/`, `api/`, `frontend/`, `data/ca
 - **Frontend check:** `npm --prefix frontend run build` (`tsc --noEmit && vite build`).
 - **Verify new data sources empirically** (check real SF feature counts, null rates, CRS, and filters — e.g., ArcGIS layers sometimes include outside-area polygons).
 - **Visually inspect screenshots** when changing map styling or README media.
+- **Docker smoke test:** Keep the build-time `RUN` smoke test (executed as `USER citysearch`) in `Dockerfile.cloudrun` and `backend/Dockerfile` importing `osmium` and `citysearch.api:create_app` so missing native libs (like `libexpat.so.1`) fail the build before deploy.
+- **Cloud Run cost cap:** Keep both revision-level (`--max-instances=1`) and service-level (`gcloud beta run services update --max=1`) caps set to `1` in `scripts/deploy_cloudrun.sh`.
 - **Dev servers:** The user runs `cd backend && uv run citysearch serve` and `cd frontend && npm run dev` in their own terminals. **Remind them to restart the backend** whenever backend code changes (Vite auto-reloads the frontend).
