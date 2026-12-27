@@ -422,7 +422,11 @@ class CitySearchApp {
   private readonly subtitleEl = document.getElementById("city-subtitle")!;
   private readonly footerEl = document.getElementById("panel-footer")!;
   private readonly globalErrorEl = document.getElementById("global-error")!;
+  private readonly panelEl = document.getElementById("panel")!;
+  private readonly mobilePanelToggleBtn = document.getElementById("mobile-panel-toggle-btn") as HTMLButtonElement;
   private readonly fitBoundsBtn = document.getElementById("fit-bounds-btn")!;
+  private readonly mobileQuery = window.matchMedia("(max-width: 768px)");
+  private mobilePanelOpen = false;
   private readonly presetsBarEl = document.getElementById("presets-bar")!;
   private readonly presetFeaturedEl = document.getElementById("preset-featured")!;
   private readonly presetsToggleBtn = document.getElementById("presets-toggle-btn") as HTMLButtonElement;
@@ -522,6 +526,14 @@ class CitySearchApp {
       }
     });
 
+    this.mobilePanelToggleBtn.addEventListener("click", () => {
+      this.setMobilePanelOpen(!this.mobilePanelOpen);
+    });
+    this.mobileQuery.addEventListener("change", () => {
+      this.syncMobilePanelState();
+    });
+    this.syncMobilePanelState();
+
     this.builderToggleBtn.addEventListener("click", () => {
       this.formVisible = !this.formVisible;
       this.layerFormEl.hidden = !this.formVisible;
@@ -587,7 +599,11 @@ class CitySearchApp {
     }
 
     this.pickPinBtn.addEventListener("click", () => {
-      this.setPickingPin(!this.isPickingPin);
+      const next = !this.isPickingPin;
+      this.setPickingPin(next);
+      if (next && this.mobileQuery.matches) {
+        this.setMobilePanelOpen(false);
+      }
     });
 
     const syncPinFromInputs = (): void => {
@@ -977,7 +993,30 @@ class CitySearchApp {
     });
   }
 
+  private isMobileViewport(): boolean {
+    return this.mobileQuery.matches;
+  }
+
+  private syncMobilePanelState(): void {
+    const collapsed = this.isMobileViewport() && !this.mobilePanelOpen;
+    this.panelEl.classList.toggle("mobile-collapsed", collapsed);
+    this.mobilePanelToggleBtn.setAttribute("aria-expanded", String(!collapsed));
+    this.mobilePanelToggleBtn.textContent = collapsed ? "Layers" : "Done";
+  }
+
+  private setMobilePanelOpen(open: boolean): void {
+    this.mobilePanelOpen = open;
+    if (open && this.isMobileViewport() && this.presetsOpen) {
+      this.setPresetsOpen(false);
+    }
+    this.syncMobilePanelState();
+  }
+
   private setPresetsOpen(open: boolean): void {
+    if (open && this.isMobileViewport() && this.mobilePanelOpen) {
+      this.mobilePanelOpen = false;
+      this.syncMobilePanelState();
+    }
     this.presetsOpen = open;
     this.presetListEl.hidden = !open;
     this.presetFeaturedEl.hidden = open;
@@ -1103,6 +1142,9 @@ class CitySearchApp {
 
     this.nameInputEl.value = preset.name;
     this.formRole = preset.role;
+    if (this.isMobileViewport()) {
+      this.setMobilePanelOpen(true);
+    }
 
     if (preset.kind === "elevation" && preset.elevationSpec) {
       this.populateAdvancedFields(null);
