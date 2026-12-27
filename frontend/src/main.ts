@@ -569,8 +569,7 @@ class CitySearchApp {
         if (k === "environmental") {
           this.formKind = this.getSelectedEnvType();
         } else {
-          this.formKind =
-            k === "elevation" ? "elevation" : k === "hazard" ? "hazard" : k === "point" ? "point" : "osm";
+          this.formKind = k === "elevation" ? "elevation" : k === "point" ? "point" : "osm";
         }
         this.formRole = this.formKind === "hazard" ? "exclude" : "include";
         if (this.formKind !== "point") {
@@ -637,6 +636,7 @@ class CitySearchApp {
     for (const radio of this.envRadioGroupEl.querySelectorAll<HTMLInputElement>("input[type='radio']")) {
       radio.addEventListener("change", () => {
         this.formKind = this.getSelectedEnvType();
+        this.formRole = this.formKind === "hazard" ? "exclude" : "include";
         this.syncFormButtons();
         this.showFormError(null);
       });
@@ -1165,6 +1165,7 @@ class CitySearchApp {
         preset.canopySpec.maxCanopyPct != null ? String(preset.canopySpec.maxCanopyPct) : "";
     } else if (preset.kind === "hazard" && preset.hazardSpec) {
       this.populateAdvancedFields(null);
+      this.setSelectedEnvType("hazard");
       this.setSelectedHazardType(preset.hazardSpec.hazardType);
       this.syncHazardHint();
     } else if (preset.spec) {
@@ -1237,6 +1238,7 @@ class CitySearchApp {
         layer.canopySpec.maxCanopyPct != null ? String(layer.canopySpec.maxCanopyPct) : "";
     } else if (this.formKind === "hazard" && layer.hazardSpec) {
       this.populateAdvancedFields(null);
+      this.setSelectedEnvType("hazard");
       this.setSelectedHazardType(layer.hazardSpec.hazardType);
       this.syncHazardHint();
     } else if (this.formKind === "point" && layer.pointSpec) {
@@ -1325,7 +1327,8 @@ class CitySearchApp {
   }
 
   private syncFormButtons(): void {
-    const isEnvironmental = this.formKind === "fog" || this.formKind === "canopy";
+    const isEnvironmental =
+      this.formKind === "fog" || this.formKind === "canopy" || this.formKind === "hazard";
     for (const btn of this.layerFormEl.querySelectorAll<HTMLButtonElement>("[data-kind]")) {
       const target = btn.dataset.kind;
       const active = target === "environmental" ? isEnvironmental : target === this.formKind;
@@ -1456,12 +1459,14 @@ class CitySearchApp {
     this.clearPreviewCircle();
   }
 
-  private getSelectedEnvType(): "fog" | "canopy" {
+  private getSelectedEnvType(): "fog" | "canopy" | "hazard" {
     const checked = this.envRadioGroupEl.querySelector<HTMLInputElement>("input[type='radio']:checked");
-    return checked?.value === "canopy" ? "canopy" : "fog";
+    if (checked?.value === "canopy") return "canopy";
+    if (checked?.value === "hazard") return "hazard";
+    return "fog";
   }
 
-  private setSelectedEnvType(envType: "fog" | "canopy"): void {
+  private setSelectedEnvType(envType: "fog" | "canopy" | "hazard"): void {
     for (const radio of this.envRadioGroupEl.querySelectorAll<HTMLInputElement>("input[type='radio']")) {
       radio.checked = radio.value === envType;
     }

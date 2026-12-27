@@ -24,7 +24,7 @@ San Francisco spatial filter explorer (`backend/`, `api/`, `frontend/`, `data/ca
 - **Optional filters live in Advanced filters** and auto-expand when populated by a preset or `Edit`.
 - **Presets:** Each preset's `name` must match its chip `label` verbatim. Prefix hazard presets with `Hazard:`. Hide featured quick-preset chips while the expanded drawer is open so presets aren't duplicated.
 - **Layer roles & styling:**
-  - Clicking the **Hazards** tab defaults Role to `Exclude`; all other tabs default to `Include`.
+  - Selecting **Hazards** under **Environmental** defaults Role to `Exclude`; all other selections default to `Include`.
   - Every `Exclude` layer always uses red (`#dc2626`) and the diagonal hatch pattern (`exclude-hatch` / `swatch-exclude`), whether preset or custom.
   - Display active layers with `Include` first, followed by `Exclude`.
   - Newly added layers default `visible: true` and `showBuffer: true`.

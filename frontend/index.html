@@ -74,7 +74,6 @@
                 <button type="button" class="seg-btn" data-kind="point">Location</button>
                 <button type="button" class="seg-btn" data-kind="elevation">Elevation</button>
                 <button type="button" class="seg-btn" data-kind="environmental">Environmental</button>
-                <button type="button" class="seg-btn" data-kind="hazard">Hazards</button>
               </div>
             </div>
 
@@ -177,6 +176,10 @@
                     <input type="radio" name="env-type" value="canopy" />
                     <span>Tree canopy cover</span>
                   </label>
+                  <label class="hazard-radio">
+                    <input type="radio" name="env-type" value="hazard" />
+                    <span>Hazards</span>
+                  </label>
                 </div>
               </div>
 
@@ -214,31 +217,31 @@
                 </div>
                 <p class="field-hint">Percent of census tract covered by trees (includes street, park, and yard trees; SF tracts range 0.5–51%, median ~7%). Leave either blank for open-ended. Source: <a class="source-link" href="https://www.arcgis.com/home/item.html?id=838ff3c888494bc3b823e1d21ebc2c25" target="_blank" rel="noopener noreferrer">CAL FIRE / USFS (2022)</a></p>
               </div>
-            </div>
 
-            <div id="hazard-fields" class="field-group" hidden>
-              <div class="field">
-                <span class="field-label">Hazard type</span>
-                <div id="hazard-radio-group" class="hazard-radio-group" role="radiogroup" aria-label="Hazard type">
-                  <label class="hazard-radio">
-                    <input type="radio" name="hazard-type" value="liquefaction" checked />
-                    <span>Earthquake liquefaction <span class="hint">(CGS)</span></span>
-                  </label>
-                  <label class="hazard-radio">
-                    <input type="radio" name="hazard-type" value="landslide" />
-                    <span>Earthquake landslide <span class="hint">(CGS)</span></span>
-                  </label>
-                  <label class="hazard-radio">
-                    <input type="radio" name="hazard-type" value="tsunami" />
-                    <span>Tsunami hazard area <span class="hint">(CGS / Cal OES)</span></span>
-                  </label>
-                  <label class="hazard-radio">
-                    <input type="radio" name="hazard-type" value="flood" />
-                    <span>100-year flood zone <span class="hint">(FEMA)</span></span>
-                  </label>
+              <div id="hazard-fields" class="field-group" hidden>
+                <div class="field">
+                  <span class="field-label">Hazard type</span>
+                  <div id="hazard-radio-group" class="hazard-radio-group" role="radiogroup" aria-label="Hazard type">
+                    <label class="hazard-radio">
+                      <input type="radio" name="hazard-type" value="liquefaction" checked />
+                      <span>Earthquake liquefaction <span class="hint">(CGS)</span></span>
+                    </label>
+                    <label class="hazard-radio">
+                      <input type="radio" name="hazard-type" value="landslide" />
+                      <span>Earthquake landslide <span class="hint">(CGS)</span></span>
+                    </label>
+                    <label class="hazard-radio">
+                      <input type="radio" name="hazard-type" value="tsunami" />
+                      <span>Tsunami hazard area <span class="hint">(CGS / Cal OES)</span></span>
+                    </label>
+                    <label class="hazard-radio">
+                      <input type="radio" name="hazard-type" value="flood" />
+                      <span>100-year flood zone <span class="hint">(FEMA)</span></span>
+                    </label>
+                  </div>
                 </div>
+                <p id="hazard-desc-hint" class="field-hint"></p>
               </div>
-              <p id="hazard-desc-hint" class="field-hint"></p>
             </div>
 
             <div id="point-fields" class="field-group" hidden>
