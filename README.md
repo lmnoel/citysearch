@@ -4,6 +4,8 @@
 
 Most map apps help you get from A to B. Full GIS tools can answer questions like this, but they come with a steep learning curve and don't have all of the relevant data in one place. CitySearch lets you combine the features you care about — and the ones you want to avoid — directly on a map, and see how each filter narrows down the city.
 
+Try it live at **[sf.logannoel.com](https://sf.logannoel.com)**.
+
 ![CitySearch walkthrough](docs/media/demo.gif)
 
 ## What you can do

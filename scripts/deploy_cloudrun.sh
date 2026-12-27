@@ -127,6 +127,12 @@ gcloud run deploy "${SERVICE_NAME}" \
   --timeout=60 \
   --update-env-vars="CITYSEARCH_GCS_BUCKET=${CACHE_BUCKET},CITYSEARCH_USER_AGENT=${USER_AGENT}"
 
+# Cap service-level maxScale too (Cloud Console displays this separately from revision --max-instances).
+gcloud beta run services update "${SERVICE_NAME}" \
+  --project="${GCP_PROJECT}" \
+  --region="${GCP_REGION}" \
+  --max=1 >/dev/null
+
 if [[ -n "${CUSTOM_DOMAIN}" ]]; then
   echo "Checking custom domain mapping for ${CUSTOM_DOMAIN}..."
   if ! gcloud beta run domain-mappings describe \

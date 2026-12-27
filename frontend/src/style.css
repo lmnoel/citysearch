@@ -78,6 +78,13 @@ body,
   color: var(--text-secondary);
 }
 
+.panel-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
 .icon-btn {
   width: 29px;
   height: 29px;
@@ -95,6 +102,18 @@ body,
 }
 
 .icon-btn:hover {
+  background: var(--surface-hover);
+}
+
+.header-link-btn {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted);
+  text-decoration: none;
+}
+
+.header-link-btn:hover {
+  color: var(--text-primary);
   background: var(--surface-hover);
 }
 
