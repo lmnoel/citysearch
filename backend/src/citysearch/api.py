@@ -20,6 +20,7 @@ from citysearch.fog import FogFetchError
 from citysearch.geocoder import GeocodeFetchError, GeocodeRateLimitError, NominatimClient
 from citysearch.hazards import HazardFetchError
 from citysearch.osm import OverpassFetchError, OverpassTimeoutError
+from citysearch.osm_store import OsmExtractError
 from citysearch.schemas import (
     CompositeRequest,
     CompositeResponse,
@@ -211,8 +212,8 @@ def create_app(
         except OverpassTimeoutError as exc:
             logger.warning("Overpass timeout in /api/layers/source: %s", exc)
             raise HTTPException(status_code=504, detail="Map data query timed out. Try a smaller tag set.") from exc
-        except OverpassFetchError as exc:
-            logger.warning("Overpass error in /api/layers/source: %s", exc)
+        except (OverpassFetchError, OsmExtractError) as exc:
+            logger.warning("Map data error in /api/layers/source: %s", exc)
             raise HTTPException(status_code=502, detail="Could not load map data right now.") from exc
 
     @app.post("/api/layers", response_model=LayerResponse)
@@ -227,6 +228,7 @@ def create_app(
             raise HTTPException(status_code=504, detail="Map data query timed out. Try a smaller tag set.") from exc
         except (
             OverpassFetchError,
+            OsmExtractError,
             ElevationFetchError,
             HazardFetchError,
             FogFetchError,

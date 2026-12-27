@@ -50,7 +50,9 @@ has_land = processed.is_dir() and any("_land_boundary_" in p.name for p in proce
 has_walk = processed.is_dir() and any(
     p.name.endswith(".gpickle") and "_walk_" in p.name for p in processed.iterdir() if p.is_file()
 )
-missing = [name for name, ok in (("boundary", has_boundary), ("land_boundary", has_land), ("walk .gpickle", has_walk)) if not ok]
+osm_dir = cache_dir / "osm"
+has_osm_store = osm_dir.is_dir() and any(p.name.endswith(".sqlite") for p in osm_dir.iterdir() if p.is_file())
+missing = [name for name, ok in (("boundary", has_boundary), ("land_boundary", has_land), ("walk .gpickle", has_walk), ("osm .sqlite", has_osm_store)) if not ok]
 if missing:
     print(f"Warning: missing recommended base files: {', '.join(missing)}", file=sys.stderr)
 

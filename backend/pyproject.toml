@@ -8,6 +8,7 @@ dependencies = [
     "fastapi>=0.115.0",
     "geopandas>=1.0.1",
     "networkx>=3.4",
+    "osmium>=4.4.0",
     "osmnx>=2.0.0",
     "pillow>=11.0.0",
     "pyogrio>=0.10.0",

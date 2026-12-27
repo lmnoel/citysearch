@@ -22,13 +22,13 @@ METADATA_TOKEN_URL = (
 )
 GCS_JSON_API = "https://storage.googleapis.com"
 BASE_SNAPSHOT_OBJECT = "base/san_francisco_base_v1.tar.gz"
-MAX_TAR_BYTES = 250 * 1024 * 1024  # 250 MB extracted safety cap
+MAX_TAR_BYTES = 400 * 1024 * 1024  # 400 MB extracted safety cap (incl. SF OSM SQLite store)
 MAX_SOURCE_OBJ_BYTES = 16 * 1024 * 1024  # 16 MB gzipped safety cap
 MAX_SOURCE_DECOMPRESSED_BYTES = 64 * 1024 * 1024  # 64 MB decompressed safety cap
 
 
 def build_base_snapshot(cache_root: Path, out_path: Path) -> int:
-    """Write compact base cache artifacts (excluding .graphml, overpass/, and computed layers) to out_path."""
+    """Write compact base cache artifacts (excluding .graphml, .osm.pbf, overpass/, and computed layers) to out_path."""
     included = 0
     with out_path.open("wb") as raw_fh, tarfile.open(fileobj=raw_fh, mode="w:gz") as tf:
         processed = cache_root / "processed"
@@ -43,6 +43,12 @@ def build_base_snapshot(cache_root: Path, out_path: Path) -> int:
                     or (name.endswith(".gpickle") and "_walk_" in name)
                 ):
                     tf.add(path, arcname=f"processed/{name}")
+                    included += 1
+        osm_dir = cache_root / "osm"
+        if osm_dir.is_dir():
+            for path in sorted(osm_dir.iterdir()):
+                if path.is_file() and path.name.endswith(".sqlite") and not path.name.startswith("."):
+                    tf.add(path, arcname=f"osm/{path.name}")
                     included += 1
         for subdir in ("elevation", "transit", "hazards", "fog", "canopy"):
             sub = cache_root / subdir
@@ -139,7 +145,7 @@ class GCSCacheStore:
             return False
 
     def pull_base_snapshot(self, cache_root: Path) -> bool:
-        raw = self.download_object(BASE_SNAPSHOT_OBJECT, max_bytes=120 * 1024 * 1024)
+        raw = self.download_object(BASE_SNAPSHOT_OBJECT, max_bytes=160 * 1024 * 1024)
         if raw is None:
             return False
         resolved_root = cache_root.resolve()

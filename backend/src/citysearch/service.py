@@ -41,10 +41,9 @@ from citysearch.transit import (
 from citysearch.osm import (
     fetch_boundary,
     fetch_land_boundary,
-    fetch_route_stop_features,
-    fetch_tags_features,
     fetch_walk_graph,
 )
+from citysearch.osm_store import LocalOsmStore, OsmExtractError, ensure_osm_store
 from citysearch.schemas import (
     CanopyLayerRequest,
     CompositeRequest,
@@ -140,6 +139,7 @@ class CitySearchService:
         self._walk_lock = threading.Lock()
         self._dem_lock = threading.Lock()
         self._transit_lock = threading.Lock()
+        self._osm_store_lock = threading.Lock()
         self._source_lock_pool = [threading.Lock() for _ in range(64)]
 
         if self._gcs is not None:
@@ -178,6 +178,7 @@ class CitySearchService:
         self._walk_node_index: tuple[list[int], STRtree] | None = None
         self._dem: CityElevationDEM | None = None
         self._transit_graph: tuple[nx.DiGraph, set[int]] | None = None
+        self._osm_store: LocalOsmStore | None = None
 
         max_cached = _env_int("CITYSEARCH_MAX_CACHED_LAYERS", 64)
         self._layer_cache: _LRUCache[tuple[BaseGeometry, int]] = _LRUCache(max_cached)
@@ -250,9 +251,25 @@ class CitySearchService:
                 self._transit_graph = build_combined_transit_graph(wg, routes, undir=undir)
         return self._transit_graph
 
+    def _ensure_osm_store(self) -> LocalOsmStore:
+        if self._osm_store is not None:
+            return self._osm_store
+        with self._osm_store_lock:
+            if self._osm_store is None:
+                self._osm_store = ensure_osm_store(
+                    self.city,
+                    self.boundary_wgs84.geometry.union_all(),
+                    self.cache.root,
+                )
+        return self._osm_store
+
     def warm_in_background(self) -> None:
         """Preload heavy caches after startup so /api/health returns immediately."""
         def _warm() -> None:
+            try:
+                self._ensure_osm_store()
+            except OsmExtractError as exc:
+                logger.warning("Background OSM store warmup failed: %s", exc)
             try:
                 self._ensure_dem()
             except ElevationFetchError as exc:
@@ -596,64 +613,44 @@ class CitySearchService:
         min_area: float | None,
         route_stops,
     ) -> gpd.GeoDataFrame:
-        src_key = self._source_cache_key(tags, route_stops)
-        # Deduplicate concurrent cold fetches (e.g., /api/layers/source + /api/layers).
-        with self._get_source_lock(src_key):
-            combined: gpd.GeoDataFrame | None = None
-            if self._gcs is not None:
-                cached_gcs = self._gcs.get_source_geojson(src_key)
-                if cached_gcs is not None:
-                    feats = cached_gcs.get("features") or []
-                    if not feats:
-                        return gpd.GeoDataFrame({"geometry": []}, geometry="geometry", crs=self.city.crs)
-                    combined = gpd.GeoDataFrame.from_features(feats, crs="EPSG:4326").to_crs(self.city.crs)
-
-            if combined is None:
-                frames: list[gpd.GeoDataFrame] = []
-                if tags:
-                    tag_gdf = fetch_tags_features(
-                        city=self.city,
-                        tags=tags,
-                        boundary_wgs84=self.boundary_wgs84,
-                        cache=self.cache,
-                    )
-                    if not tag_gdf.empty:
-                        frames.append(tag_gdf[["geometry"]])
-                if route_stops is not None:
-                    stop_gdf = fetch_route_stop_features(
-                        city=self.city,
-                        route_types=route_stops.routeTypes,
-                        ref_regex=route_stops.refRegex,
-                        network=route_stops.network,
-                        boundary_wgs84=self.boundary_wgs84,
-                        cache=self.cache,
-                    )
-                    if not stop_gdf.empty:
-                        frames.append(stop_gdf[["geometry"]])
-                if not frames:
-                    if self._gcs is not None:
-                        self._gcs.put_source_geojson_bytes(
-                            src_key,
-                            b'{"type":"FeatureCollection","features":[]}',
-                        )
-                    return gpd.GeoDataFrame({"geometry": []}, geometry="geometry", crs=self.city.crs)
-                combined = gpd.GeoDataFrame(
-                    pd.concat(frames, ignore_index=True),
-                    geometry="geometry",
-                    crs=self.city.crs,
-                )
-                if self._gcs is not None:
-                    # Persist unsimplified unfiltered GeoJSON so area math stays exact and minAreaSqM cannot bust keys.
-                    raw_exact = combined[["geometry"]].to_crs("EPSG:4326").to_json(drop_id=True).encode("utf-8")
-                    self._gcs.put_source_geojson_bytes(src_key, raw_exact)
-
-            if min_area is not None:
-                combined = combined[combined.geometry.area >= min_area].copy()
-            if len(combined) > self._max_source_features:
-                raise QueryTooLargeError(
-                    f"Query matched {len(combined):,} features (limit {self._max_source_features:,}). Narrow your tags or set a minimum area."
-                )
-            return combined
+        # Both local dev and Cloud Run query the exact same local indexed OSM store (no Overpass runtime calls).
+        store = self._ensure_osm_store()
+        frames: list[gpd.GeoDataFrame] = []
+        if tags:
+            sql_cap = self._max_source_features if min_area is None else max(self._max_source_features, 200_000)
+            try:
+                tag_gdf = store.query_tags(tags, max_features=sql_cap)
+            except OsmExtractError as exc:
+                if str(exc).startswith("QUERY_TOO_LARGE:"):
+                    count = int(str(exc).split(":", 1)[1])
+                    raise QueryTooLargeError(
+                        f"Query matched {count:,} features (limit {sql_cap:,}). Narrow your tags or set a minimum area."
+                    ) from exc
+                raise
+            if not tag_gdf.empty:
+                frames.append(tag_gdf[["geometry"]])
+        if route_stops is not None:
+            stop_gdf = store.query_route_stops(
+                route_types=route_stops.routeTypes,
+                ref_regex=route_stops.refRegex,
+                network=route_stops.network,
+            )
+            if not stop_gdf.empty:
+                frames.append(stop_gdf[["geometry"]])
+        if not frames:
+            return gpd.GeoDataFrame({"geometry": []}, geometry="geometry", crs=self.city.crs)
+        combined = gpd.GeoDataFrame(
+            pd.concat(frames, ignore_index=True),
+            geometry="geometry",
+            crs=self.city.crs,
+        )
+        if min_area is not None:
+            combined = combined[combined.geometry.area >= min_area].copy()
+        if len(combined) > self._max_source_features:
+            raise QueryTooLargeError(
+                f"Query matched {len(combined):,} features (limit {self._max_source_features:,}). Narrow your tags or set a minimum area."
+            )
+        return combined
 
     def _source_cache_key(
         self,
