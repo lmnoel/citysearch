@@ -210,17 +210,32 @@ class CitySearchService:
     def _ensure_undir_graph(self) -> nx.MultiGraph:
         if self._undir_graph is not None:
             return self._undir_graph
-        wg = self._ensure_walk_graph()
+        undir_name = f"{self.city.id}_walk_undir"
+        undir_key = stable_key("walk_undir_v1", self.city.place_query, self.city.crs)
         with self._walk_lock:
             if self._undir_graph is None:
                 t0 = time.perf_counter()
-                self._undir_graph = ox.convert.to_undirected(wg)
-                logger.info(
-                    "Built undirected walk graph cache (%d nodes, %d edges) in %.0fms",
-                    len(self._undir_graph.nodes),
-                    len(self._undir_graph.edges),
-                    (time.perf_counter() - t0) * 1000.0,
-                )
+                cached = self.cache.load_graph(undir_name, undir_key)
+                if cached is not None:
+                    self._undir_graph = cached
+                    logger.info(
+                        "Loaded undirected walk graph cache (%d nodes, %d edges) in %.0fms",
+                        len(self._undir_graph.nodes),
+                        len(self._undir_graph.edges),
+                        (time.perf_counter() - t0) * 1000.0,
+                    )
+                else:
+                    if self._walk_graph is None:
+                        self._walk_graph = fetch_walk_graph(self.city, self.boundary_wgs84, self.cache)
+                    self._undir_graph = ox.convert.to_undirected(self._walk_graph)
+                    if not self._ephemeral_compute:
+                        self.cache.save_graph_pickle_only(undir_name, undir_key, self._undir_graph)
+                    logger.info(
+                        "Built undirected walk graph cache (%d nodes, %d edges) in %.0fms",
+                        len(self._undir_graph.nodes),
+                        len(self._undir_graph.edges),
+                        (time.perf_counter() - t0) * 1000.0,
+                    )
         return self._undir_graph
 
     def _ensure_walk_node_index(self) -> tuple[list[int], STRtree]:

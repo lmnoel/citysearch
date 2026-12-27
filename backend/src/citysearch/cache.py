@@ -94,6 +94,14 @@ class DiskCache:
             path.unlink(missing_ok=True)
         return graph
 
+    def save_graph_pickle_only(self, name: str, key: str, graph: nx.Graph) -> Path:
+        pickle_path = self.graph_pickle_path(name, key)
+        tmp_path = pickle_path.with_suffix(".gpickle.tmp")
+        with tmp_path.open("wb") as fh:
+            pickle.dump(graph, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        tmp_path.replace(pickle_path)
+        return pickle_path
+
     def save_graph(self, name: str, key: str, graph: nx.MultiDiGraph) -> Path:
         pickle_path = self.graph_pickle_path(name, key)
         with pickle_path.open("wb") as fh:
