@@ -767,6 +767,7 @@ class CitySearchApp {
     this.clearLayersBtn.addEventListener("click", () => {
       this.layers = [];
       this.composite = null;
+      this.compositeFocus = false;
       this.resetForm();
       this.persist();
       this.syncMapLayers();
@@ -1993,6 +1994,7 @@ class CitySearchApp {
         this.compositeAbort = null;
       }
       this.composite = null;
+      this.compositeFocus = false;
       this.compositeLoading = false;
       this.compositeDirty = false;
       this.syncMapLayers();
